@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- RTL2832U / Nooelec NESDR -->
+    <usb-device vendor-id="2655" product-id="10290" /> <!-- 0bda:2832 -->
+    <usb-device vendor-id="2655" product-id="10296" /> <!-- 0bda:2838 -->
+    <!-- Airspy Mini -->
+    <usb-device vendor-id="7504" product-id="24737" /> <!-- 1d50:60a1 -->
+    <!-- Airspy R2 -->
+    <usb-device vendor-id="7504" product-id="24738" /> <!-- 1d50:60a2 -->
+</resources>

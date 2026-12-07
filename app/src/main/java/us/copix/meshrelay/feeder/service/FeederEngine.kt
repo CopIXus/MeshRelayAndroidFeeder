@@ -1,0 +1,481 @@
+package us.copix.meshrelay.feeder.service
+
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
+import android.os.Build
+import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import us.copix.meshrelay.feeder.BuildConfig
+import us.copix.meshrelay.feeder.audio.MdcDecoder
+import us.copix.meshrelay.feeder.audio.MultiChannelNfm
+import us.copix.meshrelay.feeder.audio.OpusEncoder
+import us.copix.meshrelay.feeder.audio.ToneGate
+import us.copix.meshrelay.feeder.config.ChannelStatus
+import us.copix.meshrelay.feeder.config.ConfigStore
+import us.copix.meshrelay.feeder.config.DigitalStatus
+import us.copix.meshrelay.feeder.config.FeederConfig
+import us.copix.meshrelay.feeder.config.ReceiverStatus
+import us.copix.meshrelay.feeder.config.SessionStatus
+import us.copix.meshrelay.feeder.config.StatusSnapshot
+import us.copix.meshrelay.feeder.config.SystemStatus
+import us.copix.meshrelay.feeder.digital.DmrDecoder
+import us.copix.meshrelay.feeder.mrs1.Mrs1Client
+import us.copix.meshrelay.feeder.mrs1.SessionConfig
+import us.copix.meshrelay.feeder.plan.Assignment
+import us.copix.meshrelay.feeder.plan.Planner
+import us.copix.meshrelay.feeder.plan.Profiles
+import us.copix.meshrelay.feeder.sdr.SdrFactory
+import us.copix.meshrelay.feeder.sdr.SdrTuner
+import us.copix.meshrelay.feeder.tak.TakClient
+import us.copix.meshrelay.feeder.usb.UsbInventory
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+
+class FeederEngine(private val context: Context) {
+    private val store = ConfigStore.get(context)
+    private val usb = UsbInventory(context)
+    private val tak = TakClient()
+    private val dmr = DmrDecoder()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val paused = AtomicBoolean(false)
+
+    private var startedAt = System.currentTimeMillis()
+    private var loopJob: Job? = null
+    private var assignment: Assignment = Assignment()
+    private val tuners = ConcurrentHashMap<String, SdrTuner>()
+    private val channelRuntime = ConcurrentHashMap<String, ChannelRuntime>()
+    private val sessions = ConcurrentHashMap<String, Mrs1Client>()
+
+    @Volatile private var digitalStatus = DigitalStatus()
+    private var usbReceiver: android.content.BroadcastReceiver? = null
+
+    data class ChannelRuntime(
+        val id: String,
+        val name: String,
+        val digital: Boolean,
+        val frequencyMhz: Double,
+        val gate: ToneGate?,
+        val mdc: MdcDecoder?,
+        val encoder: OpusEncoder,
+        var receiverId: String = "",
+        var toneOpen: Boolean = false,
+        var lastHeardAt: Long = 0L,
+        var calls: Long = 0,
+        var airtimeMs: Long = 0,
+        var lastUnitId: String = "",
+        var quality: String = "—",
+        val traffic: IntArray = IntArray(600),
+        var trafficIdx: Int = 0,
+        var gapMaxMs: Long = 0,
+        var lastAudioAt: Long = 0,
+    )
+
+    fun start() {
+        startedAt = System.currentTimeMillis()
+        usbReceiver = usb.registerAttach {
+            scope.launch { rebuild("usb-change") }
+        }
+        usb.requestAll()
+        store.addListener { cfg ->
+            scope.launch { applyConfig(cfg, "store") }
+        }
+        scope.launch { applyConfig(store.current(), "start") }
+        loopJob = scope.launch { runLoop() }
+    }
+
+    fun stop() {
+        loopJob?.cancel()
+        usbReceiver?.let { usb.unregister(it) }
+        closeAll()
+        scope.cancel()
+    }
+
+    fun pause(value: Boolean) {
+        paused.set(value)
+    }
+
+    fun isPaused(): Boolean = paused.get()
+
+    fun snapshot(): StatusSnapshot {
+        val cfg = store.current()
+        val now = System.currentTimeMillis()
+        val chans = cfg.channels.map { ch ->
+            val rt = channelRuntime[ch.id]
+            val assigned = assignment.channels.find { it.channelId == ch.id }
+            val status = when {
+                !ch.enabled -> "disabled" to ""
+                assigned != null && assigned.receiverId.isBlank() -> assigned.status to "warn"
+                rt?.toneOpen == true -> "Open" to "ok"
+                rt != null && rt.lastHeardAt > 0 -> "Active" to "ok"
+                assigned != null -> "Listening" to "ok"
+                else -> "Listening" to "ok"
+            }
+            ChannelStatus(
+                id = ch.id,
+                name = ch.name,
+                enabled = ch.enabled,
+                digital = ch.digital,
+                frequencyMhz = ch.frequencyMhz,
+                toneOpen = rt?.toneOpen == true,
+                lastHeardAt = rt?.lastHeardAt ?: 0L,
+                lastHeardAgeMs = if (rt != null && rt.lastHeardAt > 0) now - rt.lastHeardAt else -1,
+                calls = rt?.calls ?: 0,
+                airtimeMs = rt?.airtimeMs ?: 0,
+                lastUnitId = rt?.lastUnitId.orEmpty(),
+                receiverId = rt?.receiverId.orEmpty(),
+                status = status.first,
+                statusClass = status.second,
+                quality = rt?.quality ?: "—",
+                traffic = rt?.traffic?.toList() ?: emptyList(),
+            )
+        }
+        val sess = sessions.map { (key, c) ->
+            val parts = key.split("|")
+            SessionStatus(
+                label = c.label(),
+                server = parts.getOrNull(0).orEmpty(),
+                channelId = parts.getOrNull(1).orEmpty(),
+                kind = parts.getOrNull(2) ?: "lmr",
+                online = c.online(),
+                lastError = c.lastError(),
+                sent = c.sent(),
+                dropped = c.dropped(),
+            )
+        }
+        val rx = assignment.receivers.map { r ->
+            ReceiverStatus(
+                id = r.receiverId,
+                label = r.label.ifBlank { r.receiverId },
+                profile = r.profile,
+                status = r.status,
+                centerMhz = r.centerMhz,
+                channelCount = r.channelIds.size,
+                sampleDrops = tuners[r.receiverId]?.sampleDrops ?: 0,
+                serial = r.serial,
+            )
+        }
+        return StatusSnapshot(
+            startedAt = startedAt,
+            channels = chans,
+            sessions = sess,
+            digital = digitalStatus,
+            receivers = rx,
+            usb = usb.list(),
+            system = systemStatus(cfg),
+            assignment = assignment,
+            paused = paused.get(),
+        )
+    }
+
+    private fun systemStatus(cfg: FeederConfig): SystemStatus {
+        val wifi = ipv4On("wlan", "eth", "ap")
+        val tail = ipv4On("tun", "tailscale", "wg")
+        val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+        val charging = bm.isCharging
+        val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        return SystemStatus(
+            hostname = Build.MODEL,
+            version = BuildConfig.VERSION_NAME,
+            wifiIp = wifi,
+            tailscaleIp = tail,
+            consoleUrl = "http://${wifi.ifBlank { "127.0.0.1" }}:8820/",
+            batteryCharging = charging,
+            batteryPct = pct,
+            thermalStatus = "normal",
+            configSource = cfg.configSource,
+            configAppliedAt = cfg.configAppliedAt,
+            transmitCapable = false,
+            receiveOnly = true,
+        )
+    }
+
+    private fun ipv4On(vararg nameHints: String): String {
+        return try {
+            NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+                .filter { ni -> nameHints.any { ni.name.contains(it, ignoreCase = true) } && ni.isUp }
+                .flatMap { it.inetAddresses.toList() }
+                .filterIsInstance<Inet4Address>()
+                .firstOrNull { !it.isLoopbackAddress }
+                ?.hostAddress
+                .orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private suspend fun applyConfig(cfg: FeederConfig, reason: String) {
+        Log.i(TAG, "applyConfig reason=$reason channels=${cfg.channels.size}")
+        tak.apply(cfg.tak)
+        rebuild(reason)
+    }
+
+    private suspend fun rebuild(reason: String) {
+        val cfg = store.current()
+        val devices = usb.list()
+        assignment = Planner.plan(cfg, devices)
+        closeTunersNotNeeded()
+        openAssignedTuners(cfg)
+        rebuildRuntimes(cfg)
+        rebuildSessions(cfg)
+        digitalStatus = DigitalStatus(
+            enabled = cfg.digital.enabled,
+            receiving = assignment.receivers.any { it.status == "In use" },
+            detail = if (cfg.digital.enabled) "Receiving" else "off",
+        )
+        Log.i(TAG, "rebuild $reason receivers=${assignment.receivers.size} usb=${devices.size}")
+    }
+
+    private fun closeTunersNotNeeded() {
+        val needed = assignment.receivers.filter { it.status == "In use" }.map { it.receiverId }.toSet()
+        tuners.keys.toList().forEach { id ->
+            if (id !in needed) {
+                tuners.remove(id)?.close()
+            }
+        }
+    }
+
+    private fun openAssignedTuners(cfg: FeederConfig) {
+        val usbDevices = usb.devices()
+        for (r in assignment.receivers.filter { it.status == "In use" }) {
+            if (tuners.containsKey(r.receiverId)) {
+                tuners[r.receiverId]?.tune(r.centerMhz, cfg.sdr.gain)
+                continue
+            }
+            val match = usbDevices.find {
+                val serial = try {
+                    it.serialNumber
+                } catch (_: SecurityException) {
+                    null
+                }
+                serial == r.serial || it.deviceName.substringAfterLast('/') == r.receiverId
+            }
+            if (match != null && !usb.hasPermission(match)) {
+                usb.requestPermission(match)
+            }
+            val conn = match?.let { if (usb.hasPermission(it)) usb.openDevice(it) else null }
+            val profile = Profiles.of(r.profile)
+            val tuner = SdrFactory.create(match, conn, r.receiverId, profile, r.serial, r.label)
+            tuner.open()
+            tuner.tune(r.centerMhz, cfg.sdr.gain)
+            tuners[r.receiverId] = tuner
+        }
+    }
+
+    private fun rebuildRuntimes(cfg: FeederConfig) {
+        val keep = cfg.channels.map { it.id }.toSet()
+        channelRuntime.keys.filter { it !in keep }.forEach { channelRuntime.remove(it) }
+        for (ch in cfg.channels) {
+            val existing = channelRuntime[ch.id]
+            if (existing != null && existing.frequencyMhz == ch.frequencyMhz && existing.digital == ch.digital) {
+                existing.receiverId = assignment.channels.find { it.channelId == ch.id }?.receiverId.orEmpty()
+                continue
+            }
+            val gate = if (!ch.digital) {
+                ToneGate(ch.toneType, ch.toneHz, ch.dcsCode, cfg.opusHz, cfg.prerollMs, cfg.hangMs)
+            } else null
+            channelRuntime[ch.id] = ChannelRuntime(
+                id = ch.id,
+                name = ch.name,
+                digital = ch.digital,
+                frequencyMhz = ch.frequencyMhz,
+                gate = gate,
+                mdc = if (!ch.digital) MdcDecoder(cfg.opusHz) else null,
+                encoder = OpusEncoder(cfg.opusHz),
+                receiverId = assignment.channels.find { it.channelId == ch.id }?.receiverId.orEmpty(),
+            )
+        }
+    }
+
+    private fun rebuildSessions(cfg: FeederConfig) {
+        val wanted = mutableSetOf<String>()
+        for (srv in cfg.servers.filter { it.enabled }) {
+            for (feed in srv.feeds) {
+                if (feed.lmrUsername.isNotBlank()) {
+                    val key = "${srv.id}|${feed.channelId}|lmr"
+                    wanted += key
+                    if (!sessions.containsKey(key)) {
+                        val c = Mrs1Client(
+                            SessionConfig(
+                                host = srv.host,
+                                port = srv.port,
+                                username = feed.lmrUsername,
+                                password = feed.lmrPassword,
+                                agency = srv.agency,
+                                needFloor = false,
+                                label = feed.lmrUsername,
+                            )
+                        )
+                        c.start()
+                        sessions[key] = c
+                    }
+                }
+                if (feed.zelloUsername.isNotBlank()) {
+                    val key = "${srv.id}|${feed.channelId}|zello"
+                    wanted += key
+                    if (!sessions.containsKey(key)) {
+                        val c = Mrs1Client(
+                            SessionConfig(
+                                host = srv.host,
+                                port = srv.port,
+                                username = feed.zelloUsername,
+                                password = feed.zelloPassword,
+                                agency = srv.agency,
+                                channel = feed.zelloMeshChannel,
+                                forceJoin = true,
+                                needFloor = true,
+                                label = feed.zelloUsername,
+                            )
+                        )
+                        c.start()
+                        sessions[key] = c
+                    }
+                }
+            }
+        }
+        sessions.keys.filter { it !in wanted }.forEach { k ->
+            sessions.remove(k)?.stop()
+        }
+    }
+
+    private fun closeAll() {
+        sessions.values.forEach { it.stop() }
+        sessions.clear()
+        tuners.values.forEach { it.close() }
+        tuners.clear()
+        channelRuntime.clear()
+    }
+
+    private suspend fun runLoop() {
+        while (scope.isActive) {
+            if (!paused.get()) {
+                tick()
+            }
+            delay(20)
+        }
+    }
+
+    private fun tick() {
+        val cfg = store.current()
+        val now = System.currentTimeMillis()
+        for (r in assignment.receivers.filter { it.status == "In use" }) {
+            val tuner = tuners[r.receiverId] ?: continue
+            val iq = tuner.readIq(8192)
+            if (iq.isEmpty()) continue
+
+            val analogChans = cfg.channels.filter {
+                it.enabled && !it.digital && assignment.channels.find { c -> c.channelId == it.id }?.receiverId == r.receiverId
+            }
+            if (analogChans.isNotEmpty()) {
+                val offsets = analogChans.associate { ch ->
+                    ch.id to (ch.frequencyMhz - r.centerMhz) * 1e6
+                }
+                val multi = MultiChannelNfm(tuner.profile.sampleRateMhz * 1e6, cfg.opusHz, offsets)
+                val pcmMap = multi.process(iq)
+                for ((chId, pcm) in pcmMap) {
+                    handleAnalog(chId, pcm, now)
+                }
+            }
+
+            if (cfg.digital.enabled) {
+                val digitalChans = cfg.channels.filter {
+                    it.enabled && it.digital && assignment.channels.find { c -> c.channelId == it.id }?.receiverId == r.receiverId
+                }
+                if (digitalChans.isNotEmpty()) {
+                    handleDigital(iq, tuner.profile.sampleRateMhz * 1e6, cfg, now)
+                }
+            }
+        }
+
+        // Traffic bins once per second-ish via index walk.
+        channelRuntime.values.forEach { rt ->
+            if (now / 1000 != (now - 20) / 1000) {
+                rt.traffic[rt.trafficIdx % rt.traffic.size] = if (rt.toneOpen || now - rt.lastHeardAt < 1000) 1 else 0
+                rt.trafficIdx++
+            }
+        }
+    }
+
+    private fun handleAnalog(channelId: String, pcm: FloatArray, now: Long) {
+        val rt = channelRuntime[channelId] ?: return
+        val gate = rt.gate ?: return
+        val result = gate.process(pcm, now)
+        rt.toneOpen = result.open
+        if (result.transmit.isNotEmpty()) {
+            if (rt.lastAudioAt > 0) {
+                val gap = now - rt.lastAudioAt
+                if (gap > rt.gapMaxMs) rt.gapMaxMs = gap
+            }
+            rt.lastAudioAt = now
+            rt.lastHeardAt = now
+            rt.airtimeMs += (result.transmit.size * 1000L / 16000)
+            val unit = rt.mdc?.process(result.transmit).orEmpty()
+            if (unit.isNotBlank()) rt.lastUnitId = unit
+            val opus = rt.encoder.encode(result.transmit)
+            sendToChannel(channelId, opus)
+            rt.quality = if (rt.gapMaxMs > 400) "Choppy" else "Clear"
+        }
+        if (result.endTalk) {
+            rt.calls++
+            rt.gapMaxMs = 0
+        }
+    }
+
+    private fun handleDigital(iq: FloatArray, sampleRate: Double, cfg: FeederConfig, now: Long) {
+        val calls = dmr.scan(iq, sampleRate)
+        for (call in calls) {
+            val route = cfg.digital.routes.find { it.talkgroup == call.talkgroup }
+                ?: cfg.channels.find { it.digital && it.talkgroup == call.talkgroup }?.let {
+                    us.copix.meshrelay.feeder.config.DigitalRoute(talkgroup = it.talkgroup, channelId = it.id)
+                }
+            if (route == null) continue
+            digitalStatus = digitalStatus.copy(
+                receiving = true,
+                lastTalkgroup = call.talkgroup,
+                lastChannelId = route.channelId,
+                detail = if (call.encrypted) "encrypted" else "Receiving",
+            )
+            val rt = channelRuntime[route.channelId] ?: continue
+            if (call.encrypted || call.pcm.isEmpty()) {
+                rt.quality = "encrypted"
+                continue
+            }
+            rt.lastHeardAt = now
+            rt.lastUnitId = call.radioId
+            rt.calls++
+            rt.airtimeMs += (call.pcm.size * 1000L / cfg.opusHz)
+            rt.quality = "Clear"
+            val opus = rt.encoder.encode(call.pcm)
+            sendToChannel(route.channelId, opus)
+        }
+    }
+
+    private fun sendToChannel(channelId: String, opus: ByteArray) {
+        sessions.forEach { (key, client) ->
+            if (key.contains("|$channelId|")) {
+                client.sendOpus(opus)
+            }
+        }
+    }
+
+    companion object {
+        private const val TAG = "FeederEngine"
+        @Volatile private var instance: FeederEngine? = null
+
+        fun get(context: Context): FeederEngine {
+            return instance ?: synchronized(this) {
+                instance ?: FeederEngine(context).also { instance = it }
+            }
+        }
+    }
+}

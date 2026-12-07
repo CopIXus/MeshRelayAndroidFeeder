@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mesh Relay Feeder</title>
+<link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<div class="wrap">
+<header>
+<div class="blogs"><img src="/assets/logo.png" alt=""></div>
+<div class="ht"><h1 id="htitle">Mesh Relay Feeder</h1><small><span id="hver"></span> · <span id="up"></span></small></div>
+<nav class="topnav" aria-label="Views">
+<button type="button" class="navbtn active" data-nav="live">Live</button>
+<button type="button" class="navbtn" data-nav="setup">Setup</button>
+</nav>
+<a href="/logout" class="pill linkpill">Logout</a>
+<a href="#" id="aboutLink" class="pill linkpill">About</a>
+<span class="pill"><span id="hdot" class="dot"></span><span id="hstate">…</span></span>
+</header>
+
+<div id="viewLive">
+<section id="attention" class="attention hide" aria-live="polite"></section>
+<section class="card">
+<div class="m" id="met"></div>
+<h3 class="sect">Receivers</h3>
+<div id="rxStrip" class="rxstrip hint">Loading assignment…</div>
+<h3 class="sect">Channels</h3>
+<div class="phones" id="chCards"></div>
+<div class="tablewrap" id="chTable"></div>
+</section>
+</div>
+
+<div id="viewSetup" class="hide">
+<div class="sh"><span>Configuration</span>
+<button type="button" class="s" id="expandAll">Expand all</button>
+<button type="button" class="s" id="collapseAll">Collapse all</button></div>
+
+<section class="card cl open" id="c_ch">
+<h2><span>Channels</span><small id="s_ch"></small></h2>
+<div class="body">
+<p class="hint">Start empty. Add your own frequencies. Status pills show whether a stick fits — they are not choices.</p>
+<div id="chEditors"></div>
+<div class="row">
+<button type="button" class="s" id="addChannel">Add channel</button>
+<button type="button" class="s" id="addVhfMutual">Add VHF mutual-aid presets</button>
+<button type="button" class="s" id="addUhfMutual">Add UHF mutual-aid presets</button>
+</div>
+</div></section>
+
+<section class="card cl open" id="c_rx">
+<h2><span>Receivers</span><small id="s_rx"></small></h2>
+<div class="body">
+<p class="hint">Auto-assign uses the fewest plugged-in sticks that cover your list. Spare sticks show as <b>Not needed</b>.</p>
+<div id="rxEditors"></div>
+</div></section>
+
+<section class="card cl" id="c_sysdig">
+<h2><span>Digital systems</span><small id="s_sysdig"></small></h2>
+<div class="body">
+<div id="sysEditors"></div>
+<div class="row"><button type="button" class="s" id="addSystem">Add system</button></div>
+</div></section>
+
+<section class="card cl open" id="c_srv">
+<h2><span>MeshRelay servers</span><small id="s_srv"></small></h2>
+<div class="body">
+<p class="hint">Point this feeder at your own MeshRelay Server. Optional Zello inject is a second login to the same server.</p>
+<div id="srvEditors"></div>
+<div class="row"><button type="button" class="s" id="addServer">Add server</button></div>
+</div></section>
+
+<section class="card cl" id="c_dig">
+<h2><span>Digital routes</span><small id="s_dig"></small></h2>
+<div class="body">
+<p class="hint">Map talkgroups to channels. Decoder runs in this app.</p>
+<div id="digRoutes"></div>
+<div class="row"><button type="button" class="s" id="addDigRoute">Add route</button></div>
+</div></section>
+
+<section class="card cl" id="c_tak">
+<h2><span>TAK Server</span><small id="s_tak"></small></h2>
+<div class="body">
+<div class="g">
+<div><label class="sw"><input type="checkbox" id="tak_en"><i></i>Enable TAK GPS</label></div>
+<div><label class="l">Host</label><input id="tak_host" placeholder="tak.example.org"></div>
+<div><label class="l">CoT TLS port</label><input id="tak_port" type="number" value="8089"></div>
+<div><label class="l">Callsign prefix</label><input id="tak_cs" placeholder="UNIT"></div>
+<div class="full"><label class="l">Allowlist radio IDs (comma-separated)</label><input id="tak_allow" placeholder="1234567,7654321"></div>
+</div>
+<div class="m" id="takMet" style="margin-top:12px"></div>
+</div></section>
+
+<section class="card cl open" id="c_sys">
+<h2><span>System</span><small id="s_sys"></small></h2>
+<div class="body">
+<div class="g">
+<div><label class="l">Console password</label><input id="con_pw" type="password" placeholder="leave blank to keep"></div>
+<div><label class="l">Listen address</label><input id="listen" value="0.0.0.0:8820"></div>
+<div><label class="l">Opus Hz</label><select id="opus_hz"><option>16000</option><option>32000</option></select></div>
+<div><label class="l">Pre-roll ms</label><input id="preroll" type="number" value="400"></div>
+<div><label class="l">Hang ms</label><input id="hang" type="number" value="800"></div>
+<div><label class="l">Name</label><input id="ui_title" maxlength="48" placeholder="Mesh Relay Feeder"></div>
+</div>
+<div class="m" id="sysMet" style="margin-top:12px"></div>
+<p class="hint" id="cfgSource"></p>
+<p class="hint"><span class="bd">Receive only</span> Transmit stays disarmed on this build.</p>
+<div class="row">
+<label class="s" style="cursor:pointer">Upload JSON<input id="uploadCfg" type="file" accept="application/json,.json" hidden></label>
+<button type="button" class="s" id="pauseBtn">Pause</button>
+<button type="button" class="s" id="resumeBtn">Resume</button>
+</div>
+</div></section>
+
+<div class="row" style="position:sticky;bottom:8px;background:var(--bg);padding:8px 0">
+<button type="button" class="s" id="saveCfg" style="background:var(--accent);color:#062014">Save</button>
+<button type="button" class="s" id="discardCfg">Discard</button>
+</div>
+</div>
+</div>
+<script src="/assets/app.js"></script>
+</body>
+</html>

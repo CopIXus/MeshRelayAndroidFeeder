@@ -1,0 +1,89 @@
+{
+  "status_listen": "0.0.0.0:8820",
+  "console_password": "CHANGE_ME",
+  "opus_hz": 16000,
+  "preroll_ms": 400,
+  "hang_ms": 800,
+  "ui_title": "Mesh Relay Feeder",
+  "channels": [
+    {
+      "id": "agency_dispatch",
+      "name": "Dispatch",
+      "frequency_mhz": 154.000,
+      "mode": "NFM",
+      "tone_type": "ctcss",
+      "tone_hz": 100.0,
+      "enabled": true,
+      "digital": false,
+      "priority": 1
+    },
+    {
+      "id": "agency_digital",
+      "name": "Digital Dispatch",
+      "frequency_mhz": 155.000,
+      "mode": "NFM",
+      "tone_type": "none",
+      "enabled": true,
+      "digital": true,
+      "talkgroup": "1",
+      "system_id": "local",
+      "priority": 1
+    }
+  ],
+  "systems": [
+    {
+      "id": "local",
+      "name": "Local conventional DMR",
+      "protocol": "dmr",
+      "kind": "conventional",
+      "frequencies_mhz": [155.000]
+    }
+  ],
+  "digital": {
+    "enabled": true,
+    "routes": [
+      {
+        "talkgroup": "1",
+        "channel_id": "agency_digital",
+        "label": "Digital dispatch"
+      }
+    ]
+  },
+  "servers": [
+    {
+      "id": "primary",
+      "host": "meshrelay.example.com",
+      "port": 5000,
+      "agency": "CHANGE_ME",
+      "enabled": true,
+      "feeds": [
+        {
+          "channel_id": "agency_dispatch",
+          "lmr_username": "feeder-dispatch",
+          "lmr_password": "CHANGE_ME"
+        },
+        {
+          "channel_id": "agency_digital",
+          "lmr_username": "feeder-digital",
+          "lmr_password": "CHANGE_ME",
+          "zello_username": "",
+          "zello_password": "",
+          "zello_mesh_channel": 0
+        }
+      ]
+    }
+  ],
+  "tak": {
+    "enabled": false,
+    "host": "tak.example.org",
+    "port": 8089,
+    "callsign": "UNIT",
+    "allowlist": []
+  },
+  "sdr": {
+    "mode": "rtl",
+    "gain": 32.8,
+    "devices": []
+  },
+  "receivers": []
+}

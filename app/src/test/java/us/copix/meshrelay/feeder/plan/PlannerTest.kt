@@ -1,0 +1,60 @@
+package us.copix.meshrelay.feeder.plan
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import us.copix.meshrelay.feeder.config.Channel
+import us.copix.meshrelay.feeder.config.FeederConfig
+import us.copix.meshrelay.feeder.config.UsbDeviceInfo
+
+class PlannerTest {
+    @Test
+    fun packsNearbyChannelsOnOneRtl() {
+        val cfg = FeederConfig(
+            channels = listOf(
+                Channel(id = "a", name = "A", frequencyMhz = 154.1, enabled = true),
+                Channel(id = "b", name = "B", frequencyMhz = 154.3, enabled = true),
+                Channel(id = "c", name = "C", frequencyMhz = 154.5, enabled = true),
+            )
+        )
+        val usb = listOf(
+            UsbDeviceInfo(id = "0", name = "RTL", serial = "s0", profile = "rtlsdr"),
+            UsbDeviceInfo(id = "1", name = "RTL", serial = "s1", profile = "rtlsdr"),
+        )
+        val a = Planner.plan(cfg, usb)
+        val inUse = a.receivers.filter { it.status == "In use" }
+        val spare = a.receivers.filter { it.status == "Not needed" }
+        assertEquals(1, inUse.size)
+        assertEquals(1, spare.size)
+        assertTrue(a.channels.all { it.receiverId.isNotBlank() })
+    }
+
+    @Test
+    fun reportsNeedWhenSpanTooWideForRtl() {
+        val cfg = FeederConfig(
+            channels = listOf(
+                Channel(id = "lo", name = "Lo", frequencyMhz = 151.0, enabled = true),
+                Channel(id = "hi", name = "Hi", frequencyMhz = 155.5, enabled = true),
+            )
+        )
+        val usb = listOf(UsbDeviceInfo(id = "0", name = "RTL", serial = "s0", profile = "rtlsdr"))
+        val a = Planner.plan(cfg, usb)
+        assertTrue(a.moreReceiversNeeded >= 1 || a.channels.any { it.receiverId.isBlank() })
+    }
+
+    @Test
+    fun airspyR2CoversWideVhfCluster() {
+        val cfg = FeederConfig(
+            channels = listOf(
+                Channel(id = "a", frequencyMhz = 151.2, enabled = true, name = "A"),
+                Channel(id = "b", frequencyMhz = 154.3, enabled = true, name = "B"),
+                Channel(id = "c", frequencyMhz = 155.5, enabled = true, name = "C"),
+                Channel(id = "d", frequencyMhz = 158.7, enabled = true, name = "D"),
+            )
+        )
+        val usb = listOf(UsbDeviceInfo(id = "r2", name = "Airspy R2", serial = "air", profile = "airspy_r2"))
+        val a = Planner.plan(cfg, usb)
+        assertEquals(1, a.receivers.count { it.status == "In use" })
+        assertTrue(a.channels.all { it.receiverId == "r2" })
+    }
+}

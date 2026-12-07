@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Mesh Relay Feeder</string>
+    <string name="notification_channel">Feeder service</string>
+    <string name="notification_title">Mesh Relay Feeder</string>
+    <string name="notification_text">Receiving · console on port 8820</string>
+    <string name="notification_paused">Paused</string>
+    <string name="about_title">About</string>
+    <string name="about_back">Back</string>
+    <string name="about_tagline">Receive-only SDR client for MeshRelay Server. Demodulates on this device, then feeds LMR gateways over MRS1.</string>
+    <string name="about_links_heading">Source</string>
+    <string name="about_this_project">This project</string>
+    <string name="about_meshrelay_server">MeshRelay Server</string>
+    <string name="about_open">Open</string>
+    <string name="github_this_project_display">github.com/CopIXus/MeshRelayAndroidFeeder</string>
+    <string name="github_meshrelay_server_display">github.com/RyanR3/MeshRelayServer</string>
+    <string name="github_this_project_url">https://github.com/CopIXus/MeshRelayAndroidFeeder</string>
+    <string name="github_meshrelay_server_url">https://github.com/RyanR3/MeshRelayServer</string>
+    <string name="about_copyright">Required Notice: Copyright CopIX (https://copix.us)</string>
+    <string name="license_blurb">PolyForm Noncommercial 1.0.0 — free to use; may not be sold.</string>
+    <string name="receive_only">Receive only</string>
+    <string name="battery_exempt_hint">Allow unrestricted battery use so the feeder keeps running after reboot.</string>
+    <string name="restriction_config_json_title">Feeder config JSON</string>
+    <string name="restriction_config_json_desc">Full feeder configuration JSON (channels, servers, TAK). Same shape as config.example.json.</string>
+    <string name="restriction_config_url_title">Feeder config URL</string>
+    <string name="restriction_config_url_desc">Optional HTTPS URL that returns feeder configuration JSON.</string>
+    <string name="restriction_password_title">Console password</string>
+    <string name="restriction_password_desc">Password for the on-device and LAN console.</string>
+</resources>
