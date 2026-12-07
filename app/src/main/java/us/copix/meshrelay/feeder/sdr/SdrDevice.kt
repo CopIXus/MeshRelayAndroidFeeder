@@ -20,6 +20,7 @@ interface SdrTuner {
     /** Read interleaved float IQ samples. May return empty if not streaming. */
     fun readIq(maxSamples: Int = 16384): FloatArray
     fun iqSource(): String
+    fun sampleRateHz(): Double = profile.sampleRateMhz * 1e6
 }
 
 class SimulatedTuner(
@@ -75,10 +76,12 @@ object SdrFactory {
     ): SdrTuner {
         // Hardware paths open USB; until firmware bring-up completes, fall back to simulated IQ
         // so the rest of the pipeline (gate, sessions, planner, UI) is exercisable on-device.
-        return if (usbDevice != null && connection != null) {
-            UsbRtlOrAirspyTuner(id, profile, serial, label, usbDevice, connection)
-        } else {
-            SimulatedTuner(id, profile, serial, label)
+        return when {
+            usbDevice != null && connection != null && AirspyTuner.isAirspy(usbDevice) ->
+                AirspyTuner(id, profile, serial, label, usbDevice, connection)
+            usbDevice != null && connection != null ->
+                UsbRtlOrAirspyTuner(id, profile, serial, label, usbDevice, connection)
+            else -> SimulatedTuner(id, profile, serial, label)
         }
     }
 }
@@ -141,25 +144,22 @@ class UsbRtlOrAirspyTuner(
             .map { iface!!.getEndpoint(it) }
             .firstOrNull { it.direction == android.hardware.usb.UsbConstants.USB_DIR_IN }
         if (ep != null) {
-            val raw = ByteArray(maxSamples)
+            val raw = ByteArray(maxSamples.coerceAtMost(16384))
             val n = connection.bulkTransfer(ep, raw, raw.size, 200)
             if (n <= 0) {
                 sampleDrops++
-                simFallbacks++
-                lastSource = "simulated-fallback"
-                return sim.readIq(maxSamples)
+                lastSource = "rtl-not-streaming"
+                return FloatArray(0)
             }
             usbFrames++
-            // Raw bulk without Airspy/RTL firmware protocol is not trustworthy IQ yet.
-            lastSource = "usb-raw-unconfigured"
+            lastSource = "rtl-raw"
             val out = FloatArray(n)
             for (i in 0 until n) {
                 out[i] = ((raw[i].toInt() and 0xff) - 127.5f) / 127.5f
             }
             return out
         }
-        simFallbacks++
-        lastSource = "simulated-no-endpoint"
-        return sim.readIq(maxSamples)
+        lastSource = "rtl-no-endpoint"
+        return FloatArray(0)
     }
 }

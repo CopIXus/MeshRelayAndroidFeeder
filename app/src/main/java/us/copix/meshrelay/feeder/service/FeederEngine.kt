@@ -231,9 +231,11 @@ class FeederEngine(private val context: Context) {
         val note = when {
             active.isEmpty() -> "No SDR in use"
             active.any { it.iqSource.startsWith("simulated") } ->
-                "IQ is simulated fallback — Airspy/RTL USB protocol not configured yet (false opens + Choppy are expected)"
-            active.any { it.iqSource.contains("unconfigured") } ->
-                "USB bulk is reading raw bytes without Airspy/RTL tune protocol — treat RF quality as unreliable"
+                "No USB tuner open — IQ is simulated, not the Airspy"
+            active.any { it.iqSource.startsWith("airspy-") && !it.iqSource.contains("Msps") } ->
+                "Airspy setup failed: ${active.joinToString { it.iqSource }}"
+            active.any { it.iqSource.startsWith("airspy") } ->
+                "Receiving ${active.joinToString { it.iqSource }}"
             active.any { it.sampleDrops > 100 } ->
                 "High USB sample drops (${active.sumOf { it.sampleDrops }}) — check OTG power/hub"
             else -> "IQ path ${active.joinToString { it.iqSource.ifBlank { "unknown" } }}"
@@ -482,9 +484,9 @@ class FeederEngine(private val context: Context) {
                 val offsets = analogChans.associate { ch ->
                     ch.id to (ch.frequencyMhz - r.centerMhz) * 1e6
                 }
-                val key = offsets.entries.sortedBy { it.key }.joinToString("|") { "${it.key}:${"%.1f".format(it.value)}" } + "|${cfg.opusHz}"
+                val key = offsets.entries.sortedBy { it.key }.joinToString("|") { "${it.key}:${"%.1f".format(it.value)}" } + "|${cfg.opusHz}|${tuner.sampleRateHz().toInt()}"
                 val multi = nfmByReceiver[r.receiverId]?.takeIf { it.first == key }?.second
-                    ?: MultiChannelNfm(tuner.profile.sampleRateMhz * 1e6, cfg.opusHz, offsets).also {
+                    ?: MultiChannelNfm(tuner.sampleRateHz(), cfg.opusHz, offsets).also {
                         nfmByReceiver[r.receiverId] = key to it
                     }
                 val pcmMap = multi.process(iq)
@@ -500,7 +502,7 @@ class FeederEngine(private val context: Context) {
                 if (digitalChans.isNotEmpty()) {
                     // All Elizabethton digital channels share 155.415 on this pack.
                     val freq = digitalChans.map { it.frequencyMhz }.average()
-                    handleDigital(iq, tuner.profile.sampleRateMhz * 1e6, (freq - r.centerMhz) * 1e6, cfg, now)
+                    handleDigital(iq, tuner.sampleRateHz(), (freq - r.centerMhz) * 1e6, cfg, now)
                 }
             }
         }
@@ -551,7 +553,7 @@ class FeederEngine(private val context: Context) {
             sendToChannel(channelId, opus)
             rt.quality = when {
                 tuner.iqSource().startsWith("simulated") -> "Sim IQ"
-                tuner.iqSource().contains("unconfigured") -> "Raw USB"
+                !tuner.iqSource().startsWith("airspy") && !tuner.iqSource().startsWith("rtl-raw") -> tuner.iqSource()
                 tuner.sampleDrops > 500 && rt.gapMaxMs > 250 -> "USB drops"
                 rt.gapMaxMs > 400 -> "Choppy"
                 else -> "Clear"
