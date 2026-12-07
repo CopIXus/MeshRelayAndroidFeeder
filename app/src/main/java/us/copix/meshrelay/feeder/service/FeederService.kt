@@ -7,11 +7,14 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import us.copix.meshrelay.feeder.R
 import us.copix.meshrelay.feeder.console.ConsoleServer
 import us.copix.meshrelay.feeder.ui.MainActivity
@@ -24,17 +27,21 @@ class FeederService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        createChannel()
-        startForeground(NOTIF_ID, buildNotification(getString(R.string.notification_text)))
-        acquireLocks()
-        engine = FeederEngine.get(this).also { it.start() }
-        console = ConsoleServer(this, engine!!).also {
-            try {
-                it.start()
-                Log.i(TAG, "console listening on :8820")
-            } catch (e: Exception) {
-                Log.e(TAG, "console start failed", e)
+        try {
+            createChannel()
+            promoteForeground(getString(R.string.notification_text))
+            acquireLocks()
+            engine = FeederEngine.get(this).also { it.start() }
+            console = ConsoleServer(this, engine!!).also {
+                try {
+                    it.start()
+                    Log.i(TAG, "console listening on :8820")
+                } catch (e: Exception) {
+                    Log.e(TAG, "console start failed", e)
+                }
             }
+        } catch (e: Exception) {
+            Log.e(TAG, "FeederService onCreate failed", e)
         }
     }
 
@@ -42,25 +49,54 @@ class FeederService : Service() {
         when (intent?.action) {
             ACTION_PAUSE -> {
                 engine?.pause(true)
-                startForeground(NOTIF_ID, buildNotification(getString(R.string.notification_paused)))
+                promoteForeground(getString(R.string.notification_paused))
             }
             ACTION_RESUME -> {
                 engine?.pause(false)
-                startForeground(NOTIF_ID, buildNotification(getString(R.string.notification_text)))
+                promoteForeground(getString(R.string.notification_text))
             }
-            else -> startForeground(NOTIF_ID, buildNotification(getString(R.string.notification_text)))
+            else -> promoteForeground(getString(R.string.notification_text))
         }
         return START_STICKY
     }
 
     override fun onDestroy() {
-        console?.stop()
-        engine?.stop()
+        try {
+            console?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            engine?.stop()
+        } catch (_: Exception) {
+        }
         releaseLocks()
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun promoteForeground(text: String) {
+        val notification = buildNotification(text)
+        val type = if (Build.VERSION.SDK_INT >= 34) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        } else if (Build.VERSION.SDK_INT >= 29) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        } else {
+            0
+        }
+        try {
+            ServiceCompat.startForeground(this, NOTIF_ID, notification, type)
+        } catch (e: Exception) {
+            Log.e(TAG, "startForeground failed, falling back", e)
+            try {
+                @Suppress("DEPRECATION")
+                startForeground(NOTIF_ID, notification)
+            } catch (e2: Exception) {
+                Log.e(TAG, "legacy startForeground failed", e2)
+            }
+        }
+    }
 
     private fun acquireLocks() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -120,7 +156,16 @@ class FeederService : Service() {
 
         fun start(context: Context) {
             val i = Intent(context, FeederService::class.java)
-            context.startForegroundService(i)
+            try {
+                context.startForegroundService(i)
+            } catch (e: Exception) {
+                Log.e(TAG, "startForegroundService failed", e)
+                try {
+                    context.startService(i)
+                } catch (e2: Exception) {
+                    Log.e(TAG, "startService failed", e2)
+                }
+            }
         }
     }
 }

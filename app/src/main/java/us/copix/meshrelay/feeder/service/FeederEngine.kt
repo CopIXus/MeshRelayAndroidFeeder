@@ -369,11 +369,15 @@ class FeederEngine(private val context: Context) {
             // Re-scan USB ~every 2s in case attach broadcasts are missed (hubs / OTG).
             if (usbPoll >= 100) {
                 usbPoll = 0
-                val fp = usb.fingerprint()
-                if (fp != lastUsbFingerprint) {
-                    lastUsbFingerprint = fp
-                    usb.requestAll()
-                    rebuild("usb-poll")
+                try {
+                    val fp = usb.fingerprint()
+                    if (fp != lastUsbFingerprint) {
+                        lastUsbFingerprint = fp
+                        usb.requestAll()
+                        rebuild("usb-poll")
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "usb-poll failed", e)
                 }
             }
             delay(20)

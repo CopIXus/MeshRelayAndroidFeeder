@@ -7,7 +7,10 @@ import us.copix.meshrelay.feeder.service.FeederService
 class FeederApp : Application() {
     override fun onCreate() {
         super.onCreate()
-        ManagedConfigReceiver.apply(this)
-        FeederService.start(this)
+        try {
+            ManagedConfigReceiver.apply(this)
+        } catch (_: Exception) {
+        }
+        // Start from MainActivity / BootReceiver; avoid racing FGS rules in Application.onCreate.
     }
 }

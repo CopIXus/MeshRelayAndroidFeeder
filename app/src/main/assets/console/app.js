@@ -247,7 +247,7 @@ function collectConfig() {
     ...cfg,
     ui_title: $('ui_title').value,
     status_listen: $('listen').value,
-    console_password: $('con_pw').value,
+    console_password: '',
     opus_hz: Number($('opus_hz').value || 16000),
     preroll_ms: Number($('preroll').value || 400),
     hang_ms: Number($('hang').value || 800),

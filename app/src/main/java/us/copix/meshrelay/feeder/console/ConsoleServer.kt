@@ -3,6 +3,7 @@ package us.copix.meshrelay.feeder.console
 import android.content.Context
 import android.util.Log
 import fi.iki.elonen.NanoHTTPD
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import us.copix.meshrelay.feeder.config.ConfigSource
@@ -10,10 +11,11 @@ import us.copix.meshrelay.feeder.config.ConfigStore
 import us.copix.meshrelay.feeder.config.FeederConfig
 import us.copix.meshrelay.feeder.service.FeederEngine
 import java.io.ByteArrayInputStream
-import java.security.MessageDigest
-import java.security.SecureRandom
-import java.util.concurrent.ConcurrentHashMap
 
+/**
+ * Local console for the phone UI and LAN browsers.
+ * No login — physical access to the device (and LAN reachability) is the security boundary.
+ */
 class ConsoleServer(
     private val context: Context,
     private val engine: FeederEngine,
@@ -25,31 +27,16 @@ class ConsoleServer(
         prettyPrint = true
         encodeDefaults = true
     }
-    private val sessions = ConcurrentHashMap<String, Long>()
-    private val sessionTtlMs = 12 * 60 * 60 * 1000L
 
     override fun serve(session: IHTTPSession): Response {
         val path = session.uri.substringBefore('?')
         return try {
             when {
-                path == "/login" && session.method == Method.POST -> handleLogin(session)
-                path == "/logout" -> handleLogout(session)
-                path.startsWith("/api/") -> auth(session) { serveApi(path, session) }
+                path.startsWith("/api/") -> serveApi(path, session)
                 path.startsWith("/assets/") -> asset(path.removePrefix("/assets/"))
-                path == "/about" -> {
-                    if (!authed(session) && store.current().consolePassword.isNotBlank()) {
-                        asset("login.html")
-                    } else {
-                        asset("about.html")
-                    }
-                }
-                path == "/" || path.isEmpty() -> {
-                    if (!authed(session) && store.current().consolePassword.isNotBlank()) {
-                        asset("login.html")
-                    } else {
-                        asset("index.html")
-                    }
-                }
+                path == "/about" -> asset("about.html")
+                path == "/login" || path == "/logout" -> redirectHome()
+                path == "/" || path.isEmpty() -> asset("index.html")
                 else -> newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "not found")
             }
         } catch (e: Exception) {
@@ -68,14 +55,15 @@ class ConsoleServer(
                 val body = readBody(session)
                 val incoming = json.decodeFromString<FeederConfig>(body)
                 val cur = store.current()
-                val merged = mergeSecrets(cur, incoming)
+                val merged = mergeSecrets(cur, incoming).copy(consolePassword = "")
                 val source = if (session.headers["x-config-source"] == "phone") ConfigSource.PHONE else ConfigSource.WEB
                 store.apply(merged, source)
                 jsonOk(ApiOk(ok = true, message = "saved — applied in process"))
             }
             path == "/api/config/upload" && session.method == Method.POST -> {
                 val body = readBody(session)
-                store.applyJson(body, ConfigSource.WEB)
+                val parsed = json.decodeFromString<FeederConfig>(body).copy(consolePassword = "")
+                store.apply(parsed, ConfigSource.WEB)
                 jsonOk(ApiOk(ok = true, message = "uploaded — applied in process"))
             }
             path == "/api/plan/preview" && session.method == Method.POST ->
@@ -95,7 +83,6 @@ class ConsoleServer(
     }
 
     private fun mergeSecrets(cur: FeederConfig, incoming: FeederConfig): FeederConfig {
-        val password = incoming.consolePassword.ifBlank { cur.consolePassword }
         val servers = incoming.servers.map { s ->
             val old = cur.servers.find { it.id == s.id }
             s.copy(
@@ -108,71 +95,21 @@ class ConsoleServer(
                 }
             )
         }
-        return incoming.copy(consolePassword = password, servers = servers)
+        return incoming.copy(consolePassword = "", servers = servers)
     }
 
-    private fun handleLogin(session: IHTTPSession): Response {
-        val form = HashMap<String, String>()
-        session.parseBody(form)
-        val password = form["password"] ?: session.parms["password"].orEmpty()
-        val want = store.current().consolePassword
-        if (want.isNotBlank() && password != want) {
-            return newFixedLengthResponse(Response.Status.UNAUTHORIZED, MIME_PLAINTEXT, "bad password")
-        }
-        val token = newSession()
+    private fun redirectHome(): Response {
         val resp = newFixedLengthResponse(Response.Status.REDIRECT, MIME_HTML, "")
         resp.addHeader("Location", "/")
-        resp.addHeader("Set-Cookie", "mrsf_session=$token; Path=/; HttpOnly; SameSite=Lax")
         return resp
-    }
-
-    private fun handleLogout(session: IHTTPSession): Response {
-        cookie(session)?.let { sessions.remove(it) }
-        val resp = newFixedLengthResponse(Response.Status.REDIRECT, MIME_HTML, "")
-        resp.addHeader("Location", "/")
-        resp.addHeader("Set-Cookie", "mrsf_session=; Path=/; Max-Age=0")
-        return resp
-    }
-
-    private fun auth(session: IHTTPSession, block: () -> Response): Response {
-        if (store.current().consolePassword.isBlank() || authed(session)) return block()
-        return newFixedLengthResponse(Response.Status.UNAUTHORIZED, MIME_PLAINTEXT, "auth")
-    }
-
-    private fun authed(session: IHTTPSession): Boolean {
-        val token = cookie(session) ?: return false
-        val exp = sessions[token] ?: return false
-        if (System.currentTimeMillis() > exp) {
-            sessions.remove(token)
-            return false
-        }
-        return true
-    }
-
-    private fun cookie(session: IHTTPSession): String? {
-        val raw = session.headers["cookie"] ?: return null
-        return raw.split(';')
-            .map { it.trim() }
-            .firstOrNull { it.startsWith("mrsf_session=") }
-            ?.substringAfter("=")
-    }
-
-    private fun newSession(): String {
-        val bytes = ByteArray(24)
-        SecureRandom().nextBytes(bytes)
-        val token = bytes.joinToString("") { "%02x".format(it) }
-        sessions[token] = System.currentTimeMillis() + sessionTtlMs
-        return token
     }
 
     private fun readBody(session: IHTTPSession): String {
         val map = HashMap<String, String>()
         session.parseBody(map)
-        val len = session.headers["content-length"]?.toIntOrNull() ?: 0
         if (map.containsKey("postData")) return map["postData"].orEmpty()
-        // NanoHTTPD puts large bodies in files; fall back to raw stream.
         return session.inputStream.bufferedReader().use { it.readText() }.ifBlank {
-            if (len > 0) "" else map.values.firstOrNull().orEmpty()
+            map.values.firstOrNull().orEmpty()
         }
     }
 
@@ -204,7 +141,7 @@ class ConsoleServer(
     }
 }
 
-@kotlinx.serialization.Serializable
+@Serializable
 data class ApiOk(
     val ok: Boolean = true,
     val message: String = "",
