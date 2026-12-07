@@ -11,16 +11,20 @@ import us.copix.meshrelay.feeder.config.ConfigStore
 import us.copix.meshrelay.feeder.config.FeederConfig
 import us.copix.meshrelay.feeder.service.FeederEngine
 import java.io.ByteArrayInputStream
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Local console for the phone UI and LAN browsers.
- * No login — physical access to the device (and LAN reachability) is the security boundary.
+ * The on-device WebView (loopback) stays open. A console password, when set,
+ * is required for other machines on the network.
  */
 class ConsoleServer(
     private val context: Context,
     private val engine: FeederEngine,
     port: Int = 8820,
 ) : NanoHTTPD(port) {
+    private val sessions = ConcurrentHashMap.newKeySet<String>()
     private val store = ConfigStore.get(context)
     private val json = Json {
         ignoreUnknownKeys = true
@@ -31,11 +35,22 @@ class ConsoleServer(
     override fun serve(session: IHTTPSession): Response {
         val path = session.uri.substringBefore('?')
         return try {
+            if (path == "/login" && session.method == Method.POST) return handleLogin(session)
+            if (path == "/logout") return handleLogout()
+            if (needsAuth(session) && !hasSession(session)) {
+                return if (path.startsWith("/api/")) {
+                    newFixedLengthResponse(Response.Status.UNAUTHORIZED, MIME_PLAINTEXT, "unauthorized\n")
+                } else if (path.startsWith("/assets/")) {
+                    asset(path.removePrefix("/assets/"))
+                } else {
+                    asset("login.html")
+                }
+            }
             when {
                 path.startsWith("/api/") -> serveApi(path, session)
                 path.startsWith("/assets/") -> asset(path.removePrefix("/assets/"))
                 path == "/about" -> redirectAbout()
-                path == "/login" || path == "/logout" -> redirectHome()
+                path == "/login" -> asset("login.html")
                 path == "/" || path.isEmpty() -> asset("index.html")
                 else -> newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "not found")
             }
@@ -43,6 +58,41 @@ class ConsoleServer(
             Log.e(TAG, "serve error", e)
             newFixedLengthResponse(Response.Status.INTERNAL_ERROR, MIME_PLAINTEXT, e.message)
         }
+    }
+
+    private fun needsAuth(session: IHTTPSession): Boolean {
+        if (store.current().consolePassword.isBlank()) return false
+        val ip = session.remoteIpAddress.orEmpty()
+        return ip != "127.0.0.1" && ip != "::1" && ip != "0:0:0:0:0:0:0:1"
+    }
+
+    private fun hasSession(session: IHTTPSession): Boolean {
+        val raw = session.headers["cookie"].orEmpty()
+        return raw.split(';').map { it.trim() }.any { part ->
+            val token = part.removePrefix("mrsf=")
+            part.startsWith("mrsf=") && token.isNotBlank() && sessions.contains(token)
+        }
+    }
+
+    private fun handleLogin(session: IHTTPSession): Response {
+        val body = HashMap<String, String>()
+        session.parseBody(body)
+        val given = session.parameters["password"]?.firstOrNull().orEmpty()
+        val expected = store.current().consolePassword
+        if (expected.isNotBlank() && given == expected) {
+            val token = UUID.randomUUID().toString()
+            sessions.add(token)
+            val resp = redirectHome()
+            resp.addHeader("Set-Cookie", "mrsf=$token; Path=/; HttpOnly; SameSite=Lax")
+            return resp
+        }
+        return newFixedLengthResponse(Response.Status.UNAUTHORIZED, "text/html; charset=utf-8", "bad password")
+    }
+
+    private fun handleLogout(): Response {
+        val resp = redirect("/login")
+        resp.addHeader("Set-Cookie", "mrsf=; Path=/; Max-Age=0")
+        return resp
     }
 
     private fun serveApi(path: String, session: IHTTPSession): Response {
@@ -55,14 +105,17 @@ class ConsoleServer(
                 val body = readBody(session)
                 val incoming = json.decodeFromString<FeederConfig>(body)
                 val cur = store.current()
-                val merged = mergeSecrets(cur, incoming).copy(consolePassword = "")
+                val password = incoming.consolePassword.ifBlank { cur.consolePassword }
+                val merged = mergeSecrets(cur, incoming).copy(consolePassword = password)
                 val source = if (session.headers["x-config-source"] == "phone") ConfigSource.PHONE else ConfigSource.WEB
                 store.apply(merged, source)
                 jsonOk(ApiOk(ok = true, message = "saved — applied in process"))
             }
             path == "/api/config/upload" && session.method == Method.POST -> {
                 val body = readBody(session)
-                val parsed = json.decodeFromString<FeederConfig>(body).copy(consolePassword = "")
+                val parsed = json.decodeFromString<FeederConfig>(body).let { incoming ->
+                    incoming.copy(consolePassword = incoming.consolePassword.ifBlank { store.current().consolePassword })
+                }
                 store.apply(parsed, ConfigSource.WEB)
                 jsonOk(ApiOk(ok = true, message = "uploaded — applied in process"))
             }
@@ -95,12 +148,14 @@ class ConsoleServer(
                 }
             )
         }
-        return incoming.copy(consolePassword = "", servers = servers)
+        return incoming.copy(servers = servers)
     }
 
-    private fun redirectHome(): Response {
+    private fun redirectHome(): Response = redirect("/")
+
+    private fun redirect(location: String): Response {
         val resp = newFixedLengthResponse(Response.Status.REDIRECT, MIME_HTML, "")
-        resp.addHeader("Location", "/")
+        resp.addHeader("Location", location)
         return resp
     }
 

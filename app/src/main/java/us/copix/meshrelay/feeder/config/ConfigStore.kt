@@ -45,8 +45,6 @@ class ConfigStore(context: Context) {
     @Synchronized
     fun apply(config: FeederConfig, source: ConfigSource): FeederConfig {
         val stamped = config.copy(
-            // Device possession is the console security boundary — never require a login password.
-            consolePassword = "",
             configSource = source.label,
             configAppliedAt = System.currentTimeMillis(),
         )
@@ -82,7 +80,7 @@ class ConfigStore(context: Context) {
     private fun loadOrEmpty(): FeederConfig {
         if (!file.exists()) return FeederConfig()
         return try {
-            json.decodeFromString<FeederConfig>(file.readText()).copy(consolePassword = "")
+            json.decodeFromString<FeederConfig>(file.readText())
         } catch (_: Exception) {
             FeederConfig()
         }
