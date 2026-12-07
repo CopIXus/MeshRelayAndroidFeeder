@@ -1,6 +1,27 @@
 const VIEW_KEY = 'mrsf_view';
 let cfg = null;
 let timer = null;
+let dirty = false;
+let suppressDirty = false;
+let confirmAction = null;
+
+function setDirty(on) {
+  dirty = on;
+  const bar = $('savebar');
+  if (bar) bar.classList.toggle('hide', !on);
+}
+
+function askConfirm(title, body, action) {
+  confirmAction = action;
+  $('confirmTitle').textContent = title;
+  $('confirmBody').textContent = body;
+  $('confirmModal').classList.remove('hide');
+}
+
+function closeConfirm() {
+  confirmAction = null;
+  $('confirmModal').classList.add('hide');
+}
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -175,7 +196,7 @@ function channelEditor(c, i) {
   <div class="row">
     <label class="sw"><input type="checkbox" data-f="enabled" ${c.enabled?'checked':''}><i></i>Enabled</label>
     <label class="sw"><input type="checkbox" data-f="digital" ${c.digital?'checked':''}><i></i>Digital</label>
-    <button type="button" class="s" data-rm-ch="${i}">Remove</button>
+    <button type="button" class="s danger" data-rm-ch="${i}">Remove</button>
   </div></div>`;
 }
 
@@ -224,6 +245,7 @@ function routeEditor(r, i) {
 
 function renderSetup() {
   if (!cfg) return;
+  suppressDirty = true;
   $('chEditors').innerHTML = (cfg.channels||[]).map(channelEditor).join('');
   $('s_ch').textContent = (cfg.channels||[]).length + ' channels';
   $('srvEditors').innerHTML = (cfg.servers||[]).map(serverEditor).join('');
@@ -241,6 +263,7 @@ function renderSetup() {
   $('preroll').value = cfg.preroll_ms || 400;
   $('hang').value = cfg.hang_ms || 800;
   $('ui_title').value = cfg.ui_title || '';
+  suppressDirty = false;
 }
 
 function collectConfig() {
@@ -331,6 +354,7 @@ async function refresh() {
 async function loadConfig() {
   cfg = await api('/api/config');
   renderSetup();
+  setDirty(false);
 }
 
 function wire() {
@@ -342,12 +366,16 @@ function wire() {
   document.querySelectorAll('.cl > h2').forEach((h) => h.addEventListener('click', () => h.parentElement.classList.toggle('open')));
   $('expandAll').onclick = () => document.querySelectorAll('.cl').forEach((c) => c.classList.add('open'));
   $('collapseAll').onclick = () => document.querySelectorAll('.cl').forEach((c) => c.classList.remove('open'));
-  $('addChannel').onclick = () => { cfg.channels = cfg.channels || []; cfg.channels.push({ enabled: true, tone_type: 'none', mode: 'NFM', priority: 50 }); renderSetup(); };
+  $('viewSetup').addEventListener('input', () => { if (!suppressDirty) setDirty(true); });
+  $('viewSetup').addEventListener('change', () => { if (!suppressDirty) setDirty(true); });
+  $('addChannel').onclick = () => { cfg.channels = cfg.channels || []; cfg.channels.push({ enabled: true, tone_type: 'none', mode: 'NFM', priority: 50 }); renderSetup(); setDirty(true); };
   const mergePreset = (list) => {
     cfg.channels = cfg.channels || [];
     const have = new Set(cfg.channels.map((c) => c.id));
-    list.forEach((c) => { if (!have.has(c.id)) cfg.channels.push(c); });
+    let added = false;
+    list.forEach((c) => { if (!have.has(c.id)) { cfg.channels.push(c); added = true; } });
     renderSetup();
+    if (added) setDirty(true);
   };
   $('addVhfMutual').onclick = () => mergePreset([
     { id:'vcall10', name:'VCALL10', frequency_mhz:155.7525, tone_type:'none', enabled:true, mode:'NFM', priority:40 },
@@ -362,20 +390,37 @@ function wire() {
     { id:'utac42', name:'UTAC42', frequency_mhz:453.7125, tone_type:'none', enabled:true, mode:'NFM', priority:52 },
     { id:'utac43', name:'UTAC43', frequency_mhz:453.8625, tone_type:'none', enabled:true, mode:'NFM', priority:53 },
   ]);
-  $('addServer').onclick = () => { cfg.servers = cfg.servers || []; cfg.servers.push({ id: 'primary', port: 5000, feeds: [] }); renderSetup(); };
-  $('addSystem').onclick = () => { cfg.systems = cfg.systems || []; cfg.systems.push({ protocol: 'dmr', kind: 'conventional' }); renderSetup(); };
-  $('addDigRoute').onclick = () => { cfg.digital = cfg.digital || { routes: [] }; cfg.digital.routes = cfg.digital.routes || []; cfg.digital.routes.push({}); renderSetup(); };
+  $('addServer').onclick = () => { cfg.servers = cfg.servers || []; cfg.servers.push({ id: 'primary', port: 5000, feeds: [] }); renderSetup(); setDirty(true); };
+  $('addSystem').onclick = () => { cfg.systems = cfg.systems || []; cfg.systems.push({ protocol: 'dmr', kind: 'conventional' }); renderSetup(); setDirty(true); };
+  $('addDigRoute').onclick = () => { cfg.digital = cfg.digital || { routes: [] }; cfg.digital.routes = cfg.digital.routes || []; cfg.digital.routes.push({}); renderSetup(); setDirty(true); };
+  $('confirmNo').onclick = () => closeConfirm();
+  $('confirmYes').onclick = () => {
+    const action = confirmAction;
+    closeConfirm();
+    if (action) action();
+  };
+  $('confirmModal').addEventListener('click', (e) => { if (e.target.id === 'confirmModal') closeConfirm(); });
   document.body.addEventListener('click', (e) => {
     const t = e.target;
-    if (t.dataset.rmCh != null) { cfg.channels.splice(Number(t.dataset.rmCh), 1); renderSetup(); }
-    if (t.dataset.rmSrv != null) { cfg.servers.splice(Number(t.dataset.rmSrv), 1); renderSetup(); }
-    if (t.dataset.rmSys != null) { cfg.systems.splice(Number(t.dataset.rmSys), 1); renderSetup(); }
-    if (t.dataset.rmRoute != null) { cfg.digital.routes.splice(Number(t.dataset.rmRoute), 1); renderSetup(); }
+    if (t.dataset.rmCh != null) {
+      const i = Number(t.dataset.rmCh);
+      const ch = (cfg.channels || [])[i];
+      const name = (ch && (ch.name || ch.id)) || 'this channel';
+      askConfirm('Remove channel?', `Remove ${name}? This is not saved until you tap Save.`, () => {
+        cfg.channels.splice(i, 1);
+        renderSetup();
+        setDirty(true);
+      });
+    }
+    if (t.dataset.rmSrv != null) { cfg.servers.splice(Number(t.dataset.rmSrv), 1); renderSetup(); setDirty(true); }
+    if (t.dataset.rmSys != null) { cfg.systems.splice(Number(t.dataset.rmSys), 1); renderSetup(); setDirty(true); }
+    if (t.dataset.rmRoute != null) { cfg.digital.routes.splice(Number(t.dataset.rmRoute), 1); renderSetup(); setDirty(true); }
     if (t.dataset.addFeed != null) {
       const i = Number(t.dataset.addFeed);
       cfg.servers[i].feeds = cfg.servers[i].feeds || [];
       cfg.servers[i].feeds.push({ channel_id: (cfg.channels[0] && cfg.channels[0].id) || '' });
       renderSetup();
+      setDirty(true);
     }
   });
   $('saveCfg').onclick = async () => {

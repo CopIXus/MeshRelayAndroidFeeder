@@ -1,7 +1,9 @@
 package us.copix.meshrelay.feeder.audio
 
+import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.sin
 
 /**
@@ -14,10 +16,17 @@ class NfmDemod(
     private val channelOffsetHz: Double,
 ) {
     private var loPhase = 0.0
+    private var i1 = 0.0
+    private var q1 = 0.0
+    private var i2 = 0.0
+    private var q2 = 0.0
     private var prevI = 1.0
     private var prevQ = 0.0
     private var audioAcc = 0.0
     private val decim = (sampleRate / audioRate).coerceAtLeast(1.0)
+    /** Two one-pole stages, ~8 kHz, so a neighbor a megahertz away cannot open this channel. */
+    private val alpha = (1.0 - exp(-2.0 * PI * 8000.0 / sampleRate)).coerceIn(1e-6, 0.5)
+    private val loStep = 2.0 * PI * channelOffsetHz / sampleRate
     private val out = ArrayDeque<Float>()
 
     fun processIq(iq: FloatArray): FloatArray {
@@ -30,22 +39,24 @@ class NfmDemod(
 
             val loI = cos(loPhase)
             val loQ = sin(loPhase)
-            loPhase += 2.0 * Math.PI * channelOffsetHz / sampleRate
-            if (loPhase > Math.PI * 2) loPhase -= Math.PI * 2
+            loPhase += loStep
+            if (loPhase > 2.0 * PI) loPhase -= 2.0 * PI
+            else if (loPhase < 0.0) loPhase += 2.0 * PI
 
-            // Mix to baseband.
-            val bi = si * loI + sq * loQ
-            val bq = sq * loI - si * loQ
-
-            // Polar discriminator.
-            val det = atan2(prevI * bq - prevQ * bi, prevI * bi + prevQ * bq)
-            prevI = bi
-            prevQ = bq
+            val mi = si * loI + sq * loQ
+            val mq = sq * loI - si * loQ
+            i1 += alpha * (mi - i1)
+            q1 += alpha * (mq - q1)
+            i2 += alpha * (i1 - i2)
+            q2 += alpha * (q1 - q2)
 
             audioAcc += 1.0
             if (audioAcc >= decim) {
                 audioAcc -= decim
-                out.addLast(det.toFloat().coerceIn(-1f, 1f))
+                val det = atan2(prevI * q2 - prevQ * i2, prevI * i2 + prevQ * q2)
+                prevI = i2
+                prevQ = q2
+                out.addLast((det / PI).toFloat().coerceIn(-1f, 1f))
             }
         }
         return out.toFloatArray()

@@ -112,7 +112,7 @@ class AirspyTuner(
         // Each complex sample is 4 bytes (uint16 I + uint16 Q). Android bulk cap is 16 KiB.
         val wantBytes = (maxSamples.coerceAtLeast(4) * 2).coerceAtMost(raw.size)
         val aligned = wantBytes - (wantBytes % 4)
-        val n = connection.bulkTransfer(ep, raw, aligned, 250)
+        val n = connection.bulkTransfer(ep, raw, aligned, 20)
         if (n < 4) {
             sampleDrops++
             return FloatArray(0)
@@ -150,11 +150,11 @@ class AirspyTuner(
             rates += 6_000_000
             rates += 3_000_000
         }
-        val want = (profile.sampleRateMhz * 1_000_000).toInt()
-        var index = rates.indexOf(want)
-        if (index < 0) {
-            index = rates.indices.minByOrNull { kotlin.math.abs(rates[it] - want) } ?: 0
-        }
+        // Widest rate that is a real IQ rate. Closest-to-6 picked 2.5 MHz over 10 MHz
+        // and left sheriff/rescue outside the tuner.
+        val usable = rates.filter { it in 1_000_000..20_000_000 }
+        val chosen = (if (usable.isNotEmpty()) usable else rates).maxOrNull() ?: rates.first()
+        val index = rates.indexOf(chosen).coerceAtLeast(0)
         rateHz = rates[index]
         val pack = vendorIn(CMD_SET_PACKING, 0, 0, ByteArray(1))
         val rateRc = vendorIn(CMD_SET_SAMPLERATE, 0, index, ByteArray(1))

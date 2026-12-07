@@ -152,9 +152,14 @@ class FeederEngine(private val context: Context) {
         val chans = cfg.channels.map { ch ->
             val rt = channelRuntime[ch.id]
             val assigned = assignment.channels.find { it.channelId == ch.id }
+            val rxAssign = assignment.receivers.find { it.receiverId == assigned?.receiverId }
+            val halfMhz = (tuners[assigned?.receiverId]?.sampleRateHz() ?: 0.0) / 1e6 * 0.40
+            val outOfBand = rxAssign != null && halfMhz > 0.2 &&
+                kotlin.math.abs(ch.frequencyMhz - rxAssign.centerMhz) > halfMhz
             val status = when {
                 !ch.enabled -> "disabled" to ""
                 assigned != null && assigned.receiverId.isBlank() -> assigned.status to "warn"
+                outOfBand -> "Out of band" to "warn"
                 rt?.toneOpen == true -> "Open" to "ok"
                 rt != null && rt.lastHeardAt > 0 -> "Active" to "ok"
                 assigned != null -> "Listening" to "ok"
@@ -465,7 +470,7 @@ class FeederEngine(private val context: Context) {
                     Log.w(TAG, "usb-poll failed", e)
                 }
             }
-            delay(20)
+            delay(5)
         }
     }
 
@@ -474,33 +479,37 @@ class FeederEngine(private val context: Context) {
         val now = System.currentTimeMillis()
         for (r in assignment.receivers.filter { it.status == "In use" }) {
             val tuner = tuners[r.receiverId] ?: continue
-            val iq = tuner.readIq(8192)
-            if (iq.isEmpty()) continue
-
             val analogChans = cfg.channels.filter {
                 it.enabled && !it.digital && assignment.channels.find { c -> c.channelId == it.id }?.receiverId == r.receiverId
             }
-            if (analogChans.isNotEmpty()) {
-                val offsets = analogChans.associate { ch ->
-                    ch.id to (ch.frequencyMhz - r.centerMhz) * 1e6
-                }
-                val key = offsets.entries.sortedBy { it.key }.joinToString("|") { "${it.key}:${"%.1f".format(it.value)}" } + "|${cfg.opusHz}|${tuner.sampleRateHz().toInt()}"
-                val multi = nfmByReceiver[r.receiverId]?.takeIf { it.first == key }?.second
+            val offsets = analogChans.associate { ch ->
+                ch.id to (ch.frequencyMhz - r.centerMhz) * 1e6
+            }
+            val key = offsets.entries.sortedBy { it.key }.joinToString("|") { "${it.key}:${"%.1f".format(it.value)}" } + "|${cfg.opusHz}|${tuner.sampleRateHz().toInt()}"
+            val multi = if (analogChans.isEmpty()) null else {
+                nfmByReceiver[r.receiverId]?.takeIf { it.first == key }?.second
                     ?: MultiChannelNfm(tuner.sampleRateHz(), cfg.opusHz, offsets).also {
                         nfmByReceiver[r.receiverId] = key to it
                     }
-                val pcmMap = multi.process(iq)
-                for ((chId, pcm) in pcmMap) {
-                    handleAnalog(chId, pcm, now, tuner)
-                }
             }
-
-            if (cfg.digital.enabled) {
-                val digitalChans = cfg.channels.filter {
+            val digitalChans = if (cfg.digital.enabled) {
+                cfg.channels.filter {
                     it.enabled && it.digital && assignment.channels.find { c -> c.channelId == it.id }?.receiverId == r.receiverId
                 }
+            } else emptyList()
+            val started = System.nanoTime()
+            var blocks = 0
+            while (blocks < 48 && System.nanoTime() - started < 25_000_000L) {
+                val iq = tuner.readIq(8192)
+                if (iq.size < 4) break
+                blocks++
+                if (multi != null) {
+                    val pcmMap = multi.process(iq)
+                    for ((chId, pcm) in pcmMap) {
+                        handleAnalog(chId, pcm, now, tuner)
+                    }
+                }
                 if (digitalChans.isNotEmpty()) {
-                    // All Elizabethton digital channels share 155.415 on this pack.
                     val freq = digitalChans.map { it.frequencyMhz }.average()
                     handleDigital(iq, tuner.sampleRateHz(), (freq - r.centerMhz) * 1e6, cfg, now)
                 }

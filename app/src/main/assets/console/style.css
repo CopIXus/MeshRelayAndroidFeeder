@@ -54,6 +54,10 @@ input,select,textarea{width:100%;padding:8px 10px;border-radius:8px;border:1px s
 table .ch-wf{display:block;width:100%;height:18px;border-radius:4px;background:#0a0e14;margin-top:4px}
 .savebar{position:sticky;bottom:0;background:linear-gradient(180deg,transparent,var(--bg) 28%);padding:12px 0 4px;margin-top:8px}
 .save-primary{background:var(--accent);color:#062014}
+.s.danger{background:#7f1d1d;color:#fecaca}
+.modal{position:fixed;inset:0;z-index:80;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:20px}
+.modal-card{background:var(--card);border-radius:14px;padding:18px;width:min(420px,100%);box-shadow:0 16px 40px rgba(0,0,0,.4)}
+.modal-card h3{margin:0 0 8px}
 @media(min-width:900px){.phones{display:none}}
 @media(max-width:899px){.tablewrap{display:none}}
 .login{max-width:360px;margin:10vh auto;background:var(--card);padding:24px;border-radius:16px}

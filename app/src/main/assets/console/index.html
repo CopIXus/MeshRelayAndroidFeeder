@@ -114,7 +114,7 @@
 </div>
 </div></section>
 
-<div class="row savebar">
+<div class="row savebar hide" id="savebar">
 <button type="button" class="s save-primary" id="saveCfg">Save</button>
 <button type="button" class="s" id="discardCfg">Discard</button>
 </div>
@@ -162,6 +162,16 @@
   </section>
 </div>
 </main>
+</div>
+<div id="confirmModal" class="modal hide" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+  <div class="modal-card">
+    <h3 id="confirmTitle">Remove channel?</h3>
+    <p id="confirmBody" class="hint"></p>
+    <div class="row">
+      <button type="button" class="s danger" id="confirmYes">Remove</button>
+      <button type="button" class="s" id="confirmNo">Cancel</button>
+    </div>
+  </div>
 </div>
 <script src="/assets/app.js"></script>
 </body>
