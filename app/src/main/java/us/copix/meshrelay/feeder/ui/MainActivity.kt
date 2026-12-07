@@ -17,6 +17,7 @@ import androidx.appcompat.app.AppCompatActivity
 import us.copix.meshrelay.feeder.R
 import us.copix.meshrelay.feeder.databinding.ActivityMainBinding
 import us.copix.meshrelay.feeder.service.FeederService
+import us.copix.meshrelay.feeder.update.UpdateCoordinator
 import us.copix.meshrelay.feeder.usb.UsbInventory
 
 class MainActivity : AppCompatActivity() {
@@ -53,12 +54,14 @@ class MainActivity : AppCompatActivity() {
         binding.consoleWeb.postDelayed({
             binding.bootHint.visibility = android.view.View.GONE
             binding.consoleWeb.loadUrl("http://127.0.0.1:8820/")
+            UpdateCoordinator.maybeAutoCheck(this)
         }, 800)
     }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
         menu.add(0, 1, 0, "About")
         menu.add(0, 2, 1, "Reload")
+        menu.add(0, 3, 2, getString(R.string.menu_check_updates))
         return true
     }
 
@@ -70,6 +73,10 @@ class MainActivity : AppCompatActivity() {
             }
             2 -> {
                 binding.consoleWeb.reload()
+                true
+            }
+            3 -> {
+                UpdateCoordinator.checkNow(this)
                 true
             }
             else -> super.onOptionsItemSelected(item)

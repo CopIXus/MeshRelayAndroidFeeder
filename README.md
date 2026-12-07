@@ -52,7 +52,11 @@ The shipped app starts **empty**. Add your own channels, servers, and TAK settin
 
 Application ID: `com.copix.meshrelayandroidfeeder`
 
-Install `app/build/outputs/apk/debug/meshrelayandroidfeeder-1.0.apk`. Open the app once so USB permission and battery exemption prompts can complete. Console: `http://<device-ip>:8820/`.
+Install `app/build/outputs/apk/debug/meshrelayandroidfeeder-<version>.apk` (or the APK from [Releases](https://github.com/CopIXus/MeshRelayAndroidFeeder/releases)). Open the app once so USB permission and battery exemption prompts can complete. Console: `http://<device-ip>:8820/`.
+
+### Self-update
+
+From **1.1** onward the app checks [GitHub Releases](https://github.com/CopIXus/MeshRelayAndroidFeeder/releases) on launch (about every 12 hours) and from **About → Check for updates**. When a newer tagged release with an APK asset is published, it can download and open the Android installer. Allow “install unknown apps” for this package when prompted.
 
 ## Configure
 
