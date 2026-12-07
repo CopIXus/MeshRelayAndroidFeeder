@@ -11,7 +11,10 @@ class ToneGateTest {
         val loud = FloatArray(320) { 0.2f }
         val quiet = FloatArray(320) { 0.0f }
         val t0 = 1_000L
-        val open = g.process(loud, t0)
+        // Hysteresis: need a short present streak before opening.
+        assertFalse(g.process(loud, t0).open)
+        assertFalse(g.process(loud, t0 + 10).open)
+        val open = g.process(loud, t0 + 20)
         assertTrue(open.open)
         val duringHang = g.process(quiet, t0 + 50)
         assertTrue(duringHang.open)

@@ -56,6 +56,8 @@ class FeederEngine(private val context: Context) {
     private val tuners = ConcurrentHashMap<String, SdrTuner>()
     private val channelRuntime = ConcurrentHashMap<String, ChannelRuntime>()
     private val sessions = ConcurrentHashMap<String, Mrs1Client>()
+    /** Persistent multi-channel NFM demod state keyed by receiver id. */
+    private val nfmByReceiver = ConcurrentHashMap<String, Pair<String, MultiChannelNfm>>()
 
     @Volatile private var digitalStatus = DigitalStatus()
     private var usbReceiver: android.content.BroadcastReceiver? = null
@@ -191,6 +193,7 @@ class FeederEngine(private val context: Context) {
             )
         }
         val rx = assignment.receivers.map { r ->
+            val t = tuners[r.receiverId]
             ReceiverStatus(
                 id = r.receiverId,
                 label = r.label.ifBlank { r.receiverId },
@@ -198,7 +201,10 @@ class FeederEngine(private val context: Context) {
                 status = r.status,
                 centerMhz = r.centerMhz,
                 channelCount = r.channelIds.size,
-                sampleDrops = tuners[r.receiverId]?.sampleDrops ?: 0,
+                sampleDrops = t?.sampleDrops ?: 0,
+                usbFrames = t?.usbFrames ?: 0,
+                simFallbacks = t?.simFallbacks ?: 0,
+                iqSource = t?.iqSource().orEmpty(),
                 serial = r.serial,
             )
         }
@@ -209,18 +215,29 @@ class FeederEngine(private val context: Context) {
             digital = digitalStatus,
             receivers = rx,
             usb = usbDevices,
-            system = systemStatus(cfg),
+            system = systemStatus(cfg, rx),
             assignment = assignment,
             paused = paused.get(),
         )
     }
 
-    private fun systemStatus(cfg: FeederConfig): SystemStatus {
+    private fun systemStatus(cfg: FeederConfig, receivers: List<ReceiverStatus>): SystemStatus {
         val wifi = ipv4On("wlan", "eth", "ap")
         val tail = ipv4On("tun", "tailscale", "wg")
         val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
         val charging = bm.isCharging
         val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        val active = receivers.filter { it.status == "In use" }
+        val note = when {
+            active.isEmpty() -> "No SDR in use"
+            active.any { it.iqSource.startsWith("simulated") } ->
+                "IQ is simulated fallback — Airspy/RTL USB protocol not configured yet (false opens + Choppy are expected)"
+            active.any { it.iqSource.contains("unconfigured") } ->
+                "USB bulk is reading raw bytes without Airspy/RTL tune protocol — treat RF quality as unreliable"
+            active.any { it.sampleDrops > 100 } ->
+                "High USB sample drops (${active.sumOf { it.sampleDrops }}) — check OTG power/hub"
+            else -> "IQ path ${active.joinToString { it.iqSource.ifBlank { "unknown" } }}"
+        }
         return SystemStatus(
             hostname = Build.MODEL,
             version = BuildConfig.VERSION_NAME,
@@ -234,6 +251,7 @@ class FeederEngine(private val context: Context) {
             configAppliedAt = cfg.configAppliedAt,
             transmitCapable = false,
             receiveOnly = true,
+            debugNote = note,
         )
     }
 
@@ -293,9 +311,10 @@ class FeederEngine(private val context: Context) {
         }
         digitalStatus = DigitalStatus(
             enabled = cfg.digital.enabled,
-            receiving = assignment.receivers.any { it.status == "In use" },
-            detail = if (cfg.digital.enabled) "Receiving" else "off",
+            receiving = false,
+            detail = if (cfg.digital.enabled) "DMR stub · waiting" else "off",
         )
+        nfmByReceiver.clear()
         Log.i(TAG, "rebuild $reason receivers=${assignment.receivers.size} usb=${devices.size}")
     }
 
@@ -304,6 +323,7 @@ class FeederEngine(private val context: Context) {
         tuners.keys.toList().forEach { id ->
             if (id !in needed) {
                 tuners.remove(id)?.close()
+                nfmByReceiver.remove(id)
             }
         }
     }
@@ -462,10 +482,14 @@ class FeederEngine(private val context: Context) {
                 val offsets = analogChans.associate { ch ->
                     ch.id to (ch.frequencyMhz - r.centerMhz) * 1e6
                 }
-                val multi = MultiChannelNfm(tuner.profile.sampleRateMhz * 1e6, cfg.opusHz, offsets)
+                val key = offsets.entries.sortedBy { it.key }.joinToString("|") { "${it.key}:${"%.1f".format(it.value)}" } + "|${cfg.opusHz}"
+                val multi = nfmByReceiver[r.receiverId]?.takeIf { it.first == key }?.second
+                    ?: MultiChannelNfm(tuner.profile.sampleRateMhz * 1e6, cfg.opusHz, offsets).also {
+                        nfmByReceiver[r.receiverId] = key to it
+                    }
                 val pcmMap = multi.process(iq)
                 for ((chId, pcm) in pcmMap) {
-                    handleAnalog(chId, pcm, now)
+                    handleAnalog(chId, pcm, now, tuner)
                 }
             }
 
@@ -474,7 +498,9 @@ class FeederEngine(private val context: Context) {
                     it.enabled && it.digital && assignment.channels.find { c -> c.channelId == it.id }?.receiverId == r.receiverId
                 }
                 if (digitalChans.isNotEmpty()) {
-                    handleDigital(iq, tuner.profile.sampleRateMhz * 1e6, cfg, now)
+                    // All Elizabethton digital channels share 155.415 on this pack.
+                    val freq = digitalChans.map { it.frequencyMhz }.average()
+                    handleDigital(iq, tuner.profile.sampleRateMhz * 1e6, (freq - r.centerMhz) * 1e6, cfg, now)
                 }
             }
         }
@@ -502,7 +528,7 @@ class FeederEngine(private val context: Context) {
         }
     }
 
-    private fun handleAnalog(channelId: String, pcm: FloatArray, now: Long) {
+    private fun handleAnalog(channelId: String, pcm: FloatArray, now: Long, tuner: SdrTuner) {
         val rt = channelRuntime[channelId] ?: return
         val gate = rt.gate ?: return
         val result = gate.process(pcm, now)
@@ -510,7 +536,11 @@ class FeederEngine(private val context: Context) {
         if (result.transmit.isNotEmpty()) {
             if (rt.lastAudioAt > 0) {
                 val gap = now - rt.lastAudioAt
-                if (gap > rt.gapMaxMs) rt.gapMaxMs = gap
+                if (gap > 80) {
+                    if (gap > rt.gapMaxMs) rt.gapMaxMs = gap
+                } else {
+                    rt.gapMaxMs = (rt.gapMaxMs * 0.8).toLong()
+                }
             }
             rt.lastAudioAt = now
             rt.lastHeardAt = now
@@ -519,7 +549,13 @@ class FeederEngine(private val context: Context) {
             if (unit.isNotBlank()) rt.lastUnitId = unit
             val opus = rt.encoder.encode(result.transmit)
             sendToChannel(channelId, opus)
-            rt.quality = if (rt.gapMaxMs > 400) "Choppy" else "Clear"
+            rt.quality = when {
+                tuner.iqSource().startsWith("simulated") -> "Sim IQ"
+                tuner.iqSource().contains("unconfigured") -> "Raw USB"
+                tuner.sampleDrops > 500 && rt.gapMaxMs > 250 -> "USB drops"
+                rt.gapMaxMs > 400 -> "Choppy"
+                else -> "Clear"
+            }
         }
         if (result.endTalk) {
             rt.calls++
@@ -527,21 +563,33 @@ class FeederEngine(private val context: Context) {
         }
     }
 
-    private fun handleDigital(iq: FloatArray, sampleRate: Double, cfg: FeederConfig, now: Long) {
-        val calls = dmr.scan(iq, sampleRate)
-        for (call in calls) {
-            val route = cfg.digital.routes.find { it.talkgroup == call.talkgroup }
-                ?: cfg.channels.find { it.digital && it.talkgroup == call.talkgroup }?.let {
-                    us.copix.meshrelay.feeder.config.DigitalRoute(talkgroup = it.talkgroup, channelId = it.id)
-                }
-            if (route == null) continue
+    private fun handleDigital(
+        iq: FloatArray,
+        sampleRate: Double,
+        offsetHz: Double,
+        cfg: FeederConfig,
+        now: Long,
+    ) {
+        val routes = cfg.digital.routes.map { it.talkgroup to it.channelId }
+        val result = dmr.scanAtOffset(iq, sampleRate, offsetHz, routes)
+        digitalStatus = digitalStatus.copy(
+            enabled = true,
+            receiving = result.channelEnergy >= 0.02,
+            detail = result.detail,
+            channelEnergy = result.channelEnergy,
+        )
+        // No fake talkgroup audio until a real DMR vocoder is linked.
+        for (ch in cfg.channels.filter { it.enabled && it.digital }) {
+            val rt = channelRuntime[ch.id] ?: continue
+            rt.quality = if (result.channelEnergy >= 0.02) "No TG decode" else "—"
+        }
+        for (call in result.calls) {
+            val route = cfg.digital.routes.find { it.talkgroup == call.talkgroup } ?: continue
+            val rt = channelRuntime[route.channelId] ?: continue
             digitalStatus = digitalStatus.copy(
-                receiving = true,
                 lastTalkgroup = call.talkgroup,
                 lastChannelId = route.channelId,
-                detail = if (call.encrypted) "encrypted" else "Receiving",
             )
-            val rt = channelRuntime[route.channelId] ?: continue
             if (call.encrypted || call.pcm.isEmpty()) {
                 rt.quality = "encrypted"
                 continue

@@ -38,6 +38,8 @@
     <string name="update_download_failed">Download failed</string>
     <string name="update_installing">Opening installer…</string>
     <string name="menu_check_updates">Check for updates</string>
+    <string name="update_notification_channel">App updates</string>
+    <string name="update_notification_body">Mesh Relay Feeder v%1$s is ready to install. Tap to open.</string>
     <string name="battery_exempt_hint">Allow unrestricted battery use so the feeder keeps running after reboot.</string>
     <string name="restriction_config_json_title">Feeder config JSON</string>
     <string name="restriction_config_json_desc">Full feeder configuration JSON (channels, servers, TAK). Same shape as config.example.json.</string>

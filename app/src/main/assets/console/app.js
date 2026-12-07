@@ -34,6 +34,10 @@ function fillAbout() {
   if (!el) return;
   const ver = ($('hver') && $('hver').textContent) || '';
   el.textContent = ver ? ('v' + String(ver).replace(/^v/i, '')) : '…';
+  const st = $('aboutUpdateStatus');
+  if (st && !st.dataset.touched) {
+    st.textContent = 'Current build ' + (el.textContent || '') + '. Checks GitHub Releases; also auto-checks every 15 minutes.';
+  }
 }
 
 function tile(cls, title, value, sub) {
@@ -123,10 +127,15 @@ function renderLive(st) {
   $('hstate').textContent = st.paused ? 'Paused' : 'Receiving';
 
   const notes = (st.assignment && st.assignment.notes) || [];
+  const debug = (sys && sys.debug_note) || '';
+  const dig = st.digital || {};
+  const attBits = notes.slice();
+  if (debug) attBits.push(debug);
+  if (dig.enabled && dig.detail) attBits.push(dig.detail);
   const att = $('attention');
-  if (notes.length) {
+  if (attBits.length) {
     att.classList.remove('hide');
-    att.textContent = notes.join(' · ');
+    att.textContent = attBits.join(' · ');
   } else att.classList.add('hide');
 
   const online = (st.sessions || []).filter((s) => s.online).length;
@@ -137,13 +146,16 @@ function renderLive(st) {
     tile(...sdrTile(st.usb || [])) +
     tile(open ? 'ok' : '', 'Tone open', open + ' / ' + (st.channels || []).length, 'active channels') +
     tile(online === totalS && totalS ? 'ok' : (online ? 'warn' : ''), 'Sessions', online + ' / ' + totalS, 'MeshRelay logins') +
-    tile(st.digital && st.digital.receiving ? 'ok' : '', 'Digital', (st.digital && st.digital.detail) || 'off', st.digital && st.digital.last_talkgroup ? ('TG ' + st.digital.last_talkgroup) : '');
+    tile(st.digital && st.digital.receiving ? 'warn' : '', 'Digital', (st.digital && st.digital.detail) || 'off', st.digital && st.digital.last_talkgroup ? ('TG ' + st.digital.last_talkgroup) : (st.digital && st.digital.channel_energy != null ? ('E ' + Number(st.digital.channel_energy).toFixed(3)) : ''));
 
   const rx = (st.receivers || []);
   $('rxStrip').innerHTML = rx.length ? rx.map((r) =>
     `<div class="rxchip"><b>${esc(r.label || r.id)} · <span class="bd ${r.status === 'In use' ? 'ok' : ''}">${esc(r.status)}</span></b>` +
     `<em>${r.center_mhz ? r.center_mhz.toFixed(3) + ' MHz' : '—'} · ${r.channel_count || 0} ch · ${esc(r.profile)}` +
-    (r.sample_drops ? ` · drops ${r.sample_drops}` : '') + `</em></div>`
+    (r.iq_source ? ` · IQ ${esc(r.iq_source)}` : '') +
+    (r.sample_drops ? ` · drops ${r.sample_drops}` : '') +
+    (r.sim_fallbacks ? ` · sim ${r.sim_fallbacks}` : '') +
+    (r.usb_frames ? ` · usb ${r.usb_frames}` : '') + `</em></div>`
   ).join('') : '<span class="hint">No receivers yet. Plug in SDRs or add channels in Setup.</span>';
 
   const chans = (st.channels || []).slice().sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
@@ -419,6 +431,18 @@ function wire() {
   };
   $('pauseBtn').onclick = () => api('/api/pause', { method: 'POST' }).then(refresh);
   $('resumeBtn').onclick = () => api('/api/resume', { method: 'POST' }).then(refresh);
+  const chk = $('checkUpdates');
+  if (chk) {
+    chk.onclick = () => {
+      const status = $('aboutUpdateStatus');
+      if (window.FeederApp && typeof window.FeederApp.checkUpdates === 'function') {
+        if (status) status.textContent = 'Checking for updates…';
+        window.FeederApp.checkUpdates();
+      } else if (status) {
+        status.textContent = 'Update check works in the on-device app console (FeederApp bridge). Open the phone UI or use the app menu.';
+      }
+    };
+  }
 }
 
 function initialView() {

@@ -11,12 +11,15 @@ interface SdrTuner {
     val serial: String
     val label: String
     var sampleDrops: Long
+    var usbFrames: Long
+    var simFallbacks: Long
 
     fun open()
     fun close()
     fun tune(centerMhz: Double, gain: Double, ppm: Double = 0.0)
     /** Read interleaved float IQ samples. May return empty if not streaming. */
     fun readIq(maxSamples: Int = 16384): FloatArray
+    fun iqSource(): String
 }
 
 class SimulatedTuner(
@@ -26,6 +29,8 @@ class SimulatedTuner(
     override val label: String = "Simulated ${Profiles.label(profile)}",
 ) : SdrTuner {
     override var sampleDrops: Long = 0
+    override var usbFrames: Long = 0
+    override var simFallbacks: Long = 0
     private var center = 154.0
     private var openFlag = false
     private var phase = 0.0
@@ -42,8 +47,11 @@ class SimulatedTuner(
         center = centerMhz
     }
 
+    override fun iqSource(): String = "simulated"
+
     override fun readIq(maxSamples: Int): FloatArray {
         if (!openFlag) return FloatArray(0)
+        simFallbacks++
         // Generate a quiet noise floor so demodulators keep ticking.
         val out = FloatArray(maxSamples)
         val w = 2.0 * Math.PI * 1000.0 / (profile.sampleRateMhz * 1e6)
@@ -89,8 +97,11 @@ class UsbRtlOrAirspyTuner(
     private val connection: UsbDeviceConnection,
 ) : SdrTuner {
     override var sampleDrops: Long = 0
+    override var usbFrames: Long = 0
+    override var simFallbacks: Long = 0
     private var streaming = false
     private var center = 0.0
+    private var lastSource = "usb-pending"
     private val sim = SimulatedTuner(id, profile, serial, label)
 
     override fun open() {
@@ -120,6 +131,8 @@ class UsbRtlOrAirspyTuner(
         // Vendor USB control transfers for R820T / Airspy would go here.
     }
 
+    override fun iqSource(): String = lastSource
+
     override fun readIq(maxSamples: Int): FloatArray {
         if (!streaming) return FloatArray(0)
         // Prefer USB bulk when an IN endpoint exists; otherwise keep the soft stream alive.
@@ -132,14 +145,21 @@ class UsbRtlOrAirspyTuner(
             val n = connection.bulkTransfer(ep, raw, raw.size, 200)
             if (n <= 0) {
                 sampleDrops++
+                simFallbacks++
+                lastSource = "simulated-fallback"
                 return sim.readIq(maxSamples)
             }
+            usbFrames++
+            // Raw bulk without Airspy/RTL firmware protocol is not trustworthy IQ yet.
+            lastSource = "usb-raw-unconfigured"
             val out = FloatArray(n)
             for (i in 0 until n) {
                 out[i] = ((raw[i].toInt() and 0xff) - 127.5f) / 127.5f
             }
             return out
         }
+        simFallbacks++
+        lastSource = "simulated-no-endpoint"
         return sim.readIq(maxSamples)
     }
 }

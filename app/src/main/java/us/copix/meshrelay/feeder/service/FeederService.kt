@@ -15,20 +15,33 @@ import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import us.copix.meshrelay.feeder.R
 import us.copix.meshrelay.feeder.console.ConsoleServer
 import us.copix.meshrelay.feeder.ui.MainActivity
+import us.copix.meshrelay.feeder.update.UpdateCoordinator
+import us.copix.meshrelay.feeder.update.UpdateNotifier
 
 class FeederService : Service() {
     private var engine: FeederEngine? = null
     private var console: ConsoleServer? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var updateJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
         try {
             createChannel()
+            UpdateNotifier.ensureChannel(this)
             promoteForeground(getString(R.string.notification_text))
             acquireLocks()
             engine = FeederEngine.get(this).also { it.start() }
@@ -40,8 +53,25 @@ class FeederService : Service() {
                     Log.e(TAG, "console start failed", e)
                 }
             }
+            startUpdatePolling()
         } catch (e: Exception) {
             Log.e(TAG, "FeederService onCreate failed", e)
+        }
+    }
+
+    private fun startUpdatePolling() {
+        updateJob?.cancel()
+        updateJob = scope.launch {
+            // First check a minute after boot, then every 15 minutes.
+            delay(60_000L)
+            while (isActive) {
+                try {
+                    UpdateCoordinator.checkInBackground(this@FeederService)
+                } catch (e: Exception) {
+                    Log.w(TAG, "update poll failed", e)
+                }
+                delay(UpdateCoordinator.AUTO_CHECK_INTERVAL_MS)
+            }
         }
     }
 
@@ -61,6 +91,8 @@ class FeederService : Service() {
     }
 
     override fun onDestroy() {
+        updateJob?.cancel()
+        scope.cancel()
         try {
             console?.stop()
         } catch (_: Exception) {

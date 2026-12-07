@@ -56,6 +56,7 @@ data class DigitalStatus(
     val detail: String = "",
     @SerialName("last_talkgroup") val lastTalkgroup: String = "",
     @SerialName("last_channel_id") val lastChannelId: String = "",
+    @SerialName("channel_energy") val channelEnergy: Double = 0.0,
 )
 
 @Serializable
@@ -67,6 +68,9 @@ data class ReceiverStatus(
     @SerialName("center_mhz") val centerMhz: Double = 0.0,
     @SerialName("channel_count") val channelCount: Int = 0,
     @SerialName("sample_drops") val sampleDrops: Long = 0,
+    @SerialName("usb_frames") val usbFrames: Long = 0,
+    @SerialName("sim_fallbacks") val simFallbacks: Long = 0,
+    @SerialName("iq_source") val iqSource: String = "",
     val serial: String = "",
 )
 
@@ -95,4 +99,5 @@ data class SystemStatus(
     @SerialName("config_applied_at") val configAppliedAt: Long = 0L,
     @SerialName("transmit_capable") val transmitCapable: Boolean = false,
     val receiveOnly: Boolean = true,
+    @SerialName("debug_note") val debugNote: String = "",
 )

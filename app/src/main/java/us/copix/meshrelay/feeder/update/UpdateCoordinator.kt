@@ -19,7 +19,8 @@ object UpdateCoordinator {
     private const val PREFS = "updates"
     private const val KEY_LAST_PROMPT_TAG = "last_prompt_tag"
     private const val KEY_LAST_CHECK_MS = "last_check_ms"
-    private const val AUTO_CHECK_INTERVAL_MS = 12L * 60L * 60L * 1000L
+    private const val KEY_LAST_NOTIFY_TAG = "last_notify_tag"
+    const val AUTO_CHECK_INTERVAL_MS = 15L * 60L * 1000L
 
     fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -35,7 +36,10 @@ object UpdateCoordinator {
                 is UpdateCheckResult.UpdateAvailable -> {
                     p.edit().putLong(KEY_LAST_CHECK_MS, now).apply()
                     val already = p.getString(KEY_LAST_PROMPT_TAG, null)
-                    if (already == result.update.tag) return@launch
+                    if (already == result.update.tag) {
+                        UpdateNotifier.showAvailable(activity, result.update)
+                        return@launch
+                    }
                     p.edit().putString(KEY_LAST_PROMPT_TAG, result.update.tag).apply()
                     showUpdateDialog(activity, result.update)
                 }
@@ -47,6 +51,21 @@ object UpdateCoordinator {
                 }
             }
         }
+    }
+
+    /** Background check from the feeder service — posts a notification when an update exists. */
+    suspend fun checkInBackground(context: Context): UpdateCheckResult {
+        val result = GitHubUpdateChecker.check()
+        val p = prefs(context)
+        p.edit().putLong(KEY_LAST_CHECK_MS, System.currentTimeMillis()).apply()
+        if (result is UpdateCheckResult.UpdateAvailable) {
+            val notified = p.getString(KEY_LAST_NOTIFY_TAG, null)
+            if (notified != result.update.tag) {
+                p.edit().putString(KEY_LAST_NOTIFY_TAG, result.update.tag).apply()
+                UpdateNotifier.showAvailable(context, result.update)
+            }
+        }
+        return result
     }
 
     fun checkNow(activity: Activity, showUpToDateToast: Boolean = true) {

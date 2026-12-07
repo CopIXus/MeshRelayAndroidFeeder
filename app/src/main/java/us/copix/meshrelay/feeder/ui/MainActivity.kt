@@ -9,6 +9,7 @@ import android.provider.Settings
 import android.util.Log
 import android.view.Menu
 import android.view.MenuItem
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -22,6 +23,7 @@ import us.copix.meshrelay.feeder.R
 import us.copix.meshrelay.feeder.databinding.ActivityMainBinding
 import us.copix.meshrelay.feeder.service.FeederService
 import us.copix.meshrelay.feeder.update.UpdateCoordinator
+import us.copix.meshrelay.feeder.update.UpdateNotifier
 import us.copix.meshrelay.feeder.usb.UsbInventory
 
 class MainActivity : AppCompatActivity() {
@@ -57,6 +59,7 @@ class MainActivity : AppCompatActivity() {
 
         binding.consoleWeb.settings.javaScriptEnabled = true
         binding.consoleWeb.settings.domStorageEnabled = true
+        binding.consoleWeb.addJavascriptInterface(ConsoleBridge(), "FeederApp")
         binding.consoleWeb.webChromeClient = WebChromeClient()
         binding.consoleWeb.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -69,6 +72,17 @@ class MainActivity : AppCompatActivity() {
                     return true
                 }
                 return false
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                if (intent?.getBooleanExtra(UpdateNotifier.EXTRA_OPEN_UPDATES, false) == true) {
+                    intent?.removeExtra(UpdateNotifier.EXTRA_OPEN_UPDATES)
+                    view?.evaluateJavascript(
+                        "window.setView && window.setView('about'); location.hash='about';",
+                        null,
+                    )
+                    UpdateCoordinator.checkNow(this@MainActivity)
+                }
             }
         }
         binding.bootHint.visibility = android.view.View.VISIBLE
@@ -102,6 +116,13 @@ class MainActivity : AppCompatActivity() {
         try {
             usb.requestAll()
         } catch (_: Exception) {
+        }
+    }
+
+    inner class ConsoleBridge {
+        @JavascriptInterface
+        fun checkUpdates() {
+            runOnUiThread { UpdateCoordinator.checkNow(this@MainActivity) }
         }
     }
 

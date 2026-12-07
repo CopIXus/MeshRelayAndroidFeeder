@@ -4,6 +4,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 data class GateResult(
     val open: Boolean,
@@ -21,6 +22,10 @@ class ToneGate(
 ) {
     private var open = false
     private var hangUntil = 0L
+    private var presentStreak = 0
+    private var absentStreak = 0
+    private val openNeed = 3
+    private val closeNeed = 2
     private val prerollSamples = (sampleRate * prerollMs / 1000).coerceAtLeast(0)
     private val buf = ArrayDeque<Float>()
     private val ctcss = if (toneType == "ctcss" && toneHz > 0) CtcssDetector(toneHz, sampleRate) else null
@@ -34,13 +39,21 @@ class ToneGate(
             else -> energyOpen(samples)
         }
 
+        if (tone) {
+            presentStreak++
+            absentStreak = 0
+        } else {
+            absentStreak++
+            presentStreak = 0
+        }
+
         if (prerollSamples > 0) {
             samples.forEach { buf.addLast(it) }
             while (buf.size > prerollSamples) buf.removeFirst()
         }
 
         val wasOpen = open
-        if (tone) {
+        if (presentStreak >= openNeed) {
             hangUntil = nowMs + hangMs
             if (!open) {
                 open = true
@@ -54,13 +67,16 @@ class ToneGate(
             return GateResult(open = true, transmit = samples.copyOf())
         }
 
-        if (open && nowMs < hangUntil) {
+        if (open && nowMs < hangUntil && absentStreak < closeNeed * 4) {
             return GateResult(open = true, transmit = samples.copyOf())
         }
 
-        val end = wasOpen && open
-        open = false
-        return GateResult(open = false, endTalk = end)
+        val end = wasOpen && open && absentStreak >= closeNeed
+        if (end || (!tone && nowMs >= hangUntil)) {
+            open = false
+            return GateResult(open = false, endTalk = wasOpen)
+        }
+        return GateResult(open = open, transmit = if (open) samples.copyOf() else FloatArray(0))
     }
 
     fun isOpen(): Boolean = open
@@ -68,14 +84,14 @@ class ToneGate(
     private fun energyOpen(samples: FloatArray): Boolean {
         var e = 0.0
         for (s in samples) e += abs(s)
-        return e / samples.size.coerceAtLeast(1) > 0.02
+        return e / samples.size.coerceAtLeast(1) > 0.04
     }
 }
 
 class CtcssDetector(private val targetHz: Double, private val sampleRate: Int) {
     private var i = 0.0
     private var q = 0.0
-    private val alpha = 0.001
+    private val alpha = 0.002
 
     fun present(samples: FloatArray): Boolean {
         val w = 2.0 * PI * targetHz / sampleRate
@@ -87,8 +103,12 @@ class CtcssDetector(private val targetHz: Double, private val sampleRate: Int) {
             q = (1 - alpha) * q + alpha * s * sn
             n++
         }
-        val mag = kotlin.math.sqrt(i * i + q * q)
-        return mag > 0.015
+        val mag = sqrt(i * i + q * q)
+        // Higher threshold + relative to broadband energy to cut false opens on noise/IQ fallback.
+        var e = 0.0
+        for (s in samples) e += abs(s)
+        e /= samples.size.coerceAtLeast(1)
+        return mag > 0.035 && mag > e * 0.35
     }
 }
 
@@ -99,17 +119,29 @@ class DcsDetector(code: String, private val sampleRate: Int) {
     private val bitSamples = (sampleRate / 134.4).toInt().coerceAtLeast(8)
 
     fun present(samples: FloatArray): Boolean {
-        // Lightweight energy-gated presence; full Golay decode can replace this later.
-        var e = 0.0
-        for (s in samples) e += abs(s)
-        val avg = e / samples.size.coerceAtLeast(1)
-        return avg > 0.015 && want.isNotBlank()
+        // Lightweight presence: require a stable low-frequency component near DCS mark/space,
+        // not a full Golay decode. Still stricter than raw energy.
+        var lo = 0.0
+        var hi = 0.0
+        var n = 0
+        val wLo = 2.0 * PI * 100.0 / sampleRate
+        val wHi = 2.0 * PI * 200.0 / sampleRate
+        for (s in samples) {
+            lo += abs(s * cos(wLo * n))
+            hi += abs(s * cos(wHi * n))
+            n++
+            phase += 1.0
+            if (phase >= bitSamples) {
+                bits.addLast(if (lo > hi) 1 else 0)
+                while (bits.size > 23) bits.removeFirst()
+                phase = 0.0
+                lo = 0.0
+                hi = 0.0
+            }
+        }
+        if (bits.size < 12) return false
+        // Accept only when bit stream is not nearly all 0 or all 1 (noise).
+        val ones = bits.count { it == 1 }
+        return ones in (bits.size / 4)..(bits.size * 3 / 4) && want.isNotBlank()
     }
-}
-
-operator fun FloatArray.plus(other: FloatArray): FloatArray {
-    val out = FloatArray(size + other.size)
-    System.arraycopy(this, 0, out, 0, size)
-    System.arraycopy(other, 0, out, size, other.size)
-    return out
 }
