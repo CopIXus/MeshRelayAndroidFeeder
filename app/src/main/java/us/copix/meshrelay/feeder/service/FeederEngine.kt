@@ -33,6 +33,7 @@ import us.copix.meshrelay.feeder.mrs1.SessionConfig
 import us.copix.meshrelay.feeder.plan.Assignment
 import us.copix.meshrelay.feeder.plan.Planner
 import us.copix.meshrelay.feeder.plan.Profiles
+import us.copix.meshrelay.feeder.sdr.BlockedTuner
 import us.copix.meshrelay.feeder.sdr.SdrFactory
 import us.copix.meshrelay.feeder.sdr.SdrTuner
 import us.copix.meshrelay.feeder.tak.TakClient
@@ -182,6 +183,7 @@ class FeederEngine(private val context: Context) {
                 statusClass = status.second,
                 quality = rt?.quality ?: "—",
                 traffic = rt?.orderedTraffic() ?: emptyList(),
+                fault = channelFault(ch, assigned, outOfBand),
             )
         }
         val sess = sessions.map { (key, c) ->
@@ -235,10 +237,9 @@ class FeederEngine(private val context: Context) {
         val active = receivers.filter { it.status == "In use" }
         val note = when {
             active.isEmpty() -> "No SDR in use"
-            active.any { it.iqSource.startsWith("simulated") } ->
-                "No USB tuner open — IQ is simulated, not the Airspy"
-            active.any { it.iqSource.startsWith("airspy-") && !it.iqSource.contains("Msps") } ->
-                "Airspy setup failed: ${active.joinToString { it.iqSource }}"
+            active.any { it.iqSource == "blocked" || it.iqSource.startsWith("airspy-") } ->
+                active.firstOrNull { it.iqSource == "blocked" || it.iqSource.startsWith("airspy-") }?.iqSource
+                    ?: "USB tuner is not receiving"
             active.any { it.iqSource.startsWith("airspy") } ->
                 "Receiving ${active.joinToString { it.iqSource }}"
             active.any { it.sampleDrops > 100 } ->
@@ -350,16 +351,64 @@ class FeederEngine(private val context: Context) {
                 }
                 serial == r.serial || it.deviceName.substringAfterLast('/') == r.receiverId
             }
-            if (match != null && !usb.hasPermission(match)) {
-                usb.requestPermission(match)
-            }
-            val conn = match?.let { if (usb.hasPermission(it)) usb.openDevice(it) else null }
             val profile = Profiles.of(r.profile)
+            if (match == null) {
+                tuners[r.receiverId] = BlockedTuner(
+                    r.receiverId, profile, r.serial, r.label,
+                    "No SDR is plugged in. Connect an Airspy with a USB OTG adapter, then tap Allow.",
+                )
+                continue
+            }
+            if (!usb.hasPermission(match)) {
+                usb.requestPermission(match)
+                tuners[r.receiverId] = BlockedTuner(
+                    r.receiverId, profile, r.serial, r.label, USB_PERMISSION_FAULT,
+                )
+                continue
+            }
+            val conn = usb.openDevice(match)
+            if (conn == null) {
+                usb.requestPermission(match)
+                tuners[r.receiverId] = BlockedTuner(
+                    r.receiverId, profile, r.serial, r.label, USB_OPEN_FAULT,
+                )
+                continue
+            }
             val tuner = SdrFactory.create(match, conn, r.receiverId, profile, r.serial, r.label)
             tuner.open()
+            if (tuner.fault().isNotBlank()) {
+                Log.w(TAG, "tuner ${r.receiverId} ${tuner.fault()}")
+            }
             tuner.tune(r.centerMhz, cfg.sdr.gain)
             tuners[r.receiverId] = tuner
         }
+    }
+
+    private fun channelFault(
+        ch: us.copix.meshrelay.feeder.config.Channel,
+        assigned: us.copix.meshrelay.feeder.plan.ChannelOut?,
+        outOfBand: Boolean,
+    ): String {
+        if (!ch.enabled) return ""
+        val tuner = tuners[assigned?.receiverId]
+        val tunerFault = tuner?.fault().orEmpty()
+        if (tuner == null || tunerFault.isNotBlank()) {
+            return tunerFault.ifBlank {
+                "This channel has no receiver. Plug in an Airspy or RTL-SDR and allow USB access."
+            }
+        }
+        if (outOfBand) {
+            return "This frequency is outside the stick's bandwidth. Split the list across two SDRs or use a wider Airspy rate."
+        }
+        if (ch.digital) {
+            return "DMR is not decoded in this app yet. Elizabethton police and fire stay quiet until a real vocoder is added."
+        }
+        val session = sessions.entries.firstOrNull { it.key.contains("|${ch.id}|") }?.value
+        if (session != null && !session.online()) {
+            val why = session.lastError().ifBlank { "not connected" }
+            return "Audio is not reaching MeshRelay ($why). The phone client still speaks plaintext MRS1; the server requires a secure login."
+        }
+        return ""
     }
 
     private fun rebuildRuntimes(cfg: FeederConfig) {
@@ -561,8 +610,8 @@ class FeederEngine(private val context: Context) {
             val opus = rt.encoder.encode(result.transmit)
             sendToChannel(channelId, opus)
             rt.quality = when {
-                tuner.iqSource().startsWith("simulated") -> "Sim IQ"
-                !tuner.iqSource().startsWith("airspy") && !tuner.iqSource().startsWith("rtl-raw") -> tuner.iqSource()
+                tuner.fault().isNotBlank() -> "No RF"
+                !tuner.iqSource().startsWith("airspy") -> tuner.iqSource()
                 tuner.sampleDrops > 500 && rt.gapMaxMs > 250 -> "USB drops"
                 rt.gapMaxMs > 400 -> "Choppy"
                 else -> "Clear"
@@ -631,6 +680,10 @@ class FeederEngine(private val context: Context) {
     companion object {
         private const val TAG = "FeederEngine"
         private const val TRAFFIC_HISTORY_SEC = 600 // 10 minutes
+        private const val USB_PERMISSION_FAULT =
+            "USB permission is missing. Tap Allow on the prompt. If no prompt appears, unplug and replug the stick. On an Atlas device, set Knox USB host (OTG) to Allowed, include USB class VEN or leave the class list empty, and add USB default access for com.copix.meshrelayandroidfeeder vendor 1d50 product 60a1."
+        private const val USB_OPEN_FAULT =
+            "Android refused to open the SDR. Replug it and tap Allow. If Atlas manages this phone, USB host (OTG) must be Allowed and this app needs default USB access for vendor 1d50 product 60a1."
         @Volatile private var instance: FeederEngine? = null
 
         fun get(context: Context): FeederEngine {

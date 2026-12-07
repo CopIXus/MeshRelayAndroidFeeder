@@ -20,6 +20,8 @@ interface SdrTuner {
     /** Read interleaved float IQ samples. May return empty if not streaming. */
     fun readIq(maxSamples: Int = 16384): FloatArray
     fun iqSource(): String
+    /** Empty when this tuner is producing real samples. Otherwise what the operator must do. */
+    fun fault(): String = ""
     fun sampleRateHz(): Double = profile.sampleRateMhz * 1e6
 }
 
@@ -81,9 +83,31 @@ object SdrFactory {
                 AirspyTuner(id, profile, serial, label, usbDevice, connection)
             usbDevice != null && connection != null ->
                 UsbRtlOrAirspyTuner(id, profile, serial, label, usbDevice, connection)
-            else -> SimulatedTuner(id, profile, serial, label)
+            else -> BlockedTuner(
+                id, profile, serial, label,
+                "No USB stick is open. Plug in an Airspy or RTL-SDR and allow USB access.",
+            )
         }
     }
+}
+
+/** A receiver slot that is not producing IQ. readIq stays empty so nothing is invented. */
+class BlockedTuner(
+    override val id: String,
+    override val profile: Profile,
+    override val serial: String,
+    override val label: String,
+    private val reason: String,
+) : SdrTuner {
+    override var sampleDrops: Long = 0
+    override var usbFrames: Long = 0
+    override var simFallbacks: Long = 0
+    override fun open() {}
+    override fun close() {}
+    override fun tune(centerMhz: Double, gain: Double, ppm: Double) {}
+    override fun readIq(maxSamples: Int): FloatArray = FloatArray(0)
+    override fun iqSource(): String = "blocked"
+    override fun fault(): String = reason
 }
 
 /**
@@ -104,21 +128,18 @@ class UsbRtlOrAirspyTuner(
     override var simFallbacks: Long = 0
     private var streaming = false
     private var center = 0.0
-    private var lastSource = "usb-pending"
-    private val sim = SimulatedTuner(id, profile, serial, label)
+    private var lastSource = "rtl-pending"
 
     override fun open() {
         streaming = true
-        sim.open()
-        // Attempt to claim first interface for bulk transfers when present.
         if (device.interfaceCount > 0) {
             connection.claimInterface(device.getInterface(0), true)
         }
+        lastSource = "rtl-no-protocol"
     }
 
     override fun close() {
         streaming = false
-        sim.close()
         if (device.interfaceCount > 0) {
             try {
                 connection.releaseInterface(device.getInterface(0))
@@ -130,36 +151,15 @@ class UsbRtlOrAirspyTuner(
 
     override fun tune(centerMhz: Double, gain: Double, ppm: Double) {
         center = centerMhz
-        sim.tune(centerMhz, gain, ppm)
-        // Vendor USB control transfers for R820T / Airspy would go here.
     }
 
     override fun iqSource(): String = lastSource
 
+    override fun fault(): String =
+        "RTL-SDR is visible but this app does not program the R820T tuner yet, so it is not receiving. Use an Airspy Mini or R2."
+
     override fun readIq(maxSamples: Int): FloatArray {
-        if (!streaming) return FloatArray(0)
-        // Prefer USB bulk when an IN endpoint exists; otherwise keep the soft stream alive.
-        val iface = if (device.interfaceCount > 0) device.getInterface(0) else null
-        val ep = (0 until (iface?.endpointCount ?: 0))
-            .map { iface!!.getEndpoint(it) }
-            .firstOrNull { it.direction == android.hardware.usb.UsbConstants.USB_DIR_IN }
-        if (ep != null) {
-            val raw = ByteArray(maxSamples.coerceAtMost(16384))
-            val n = connection.bulkTransfer(ep, raw, raw.size, 200)
-            if (n <= 0) {
-                sampleDrops++
-                lastSource = "rtl-not-streaming"
-                return FloatArray(0)
-            }
-            usbFrames++
-            lastSource = "rtl-raw"
-            val out = FloatArray(n)
-            for (i in 0 until n) {
-                out[i] = ((raw[i].toInt() and 0xff) - 127.5f) / 127.5f
-            }
-            return out
-        }
-        lastSource = "rtl-no-endpoint"
+        sampleDrops++
         return FloatArray(0)
     }
 }

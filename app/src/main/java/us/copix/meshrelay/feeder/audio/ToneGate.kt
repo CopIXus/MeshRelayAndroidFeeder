@@ -91,11 +91,11 @@ class ToneGate(
 class CtcssDetector(private val targetHz: Double, private val sampleRate: Int) {
     private var i = 0.0
     private var q = 0.0
+    private var n = 0
     private val alpha = 0.002
 
     fun present(samples: FloatArray): Boolean {
         val w = 2.0 * PI * targetHz / sampleRate
-        var n = 0
         for (s in samples) {
             val c = cos(w * n)
             val sn = sin(w * n)

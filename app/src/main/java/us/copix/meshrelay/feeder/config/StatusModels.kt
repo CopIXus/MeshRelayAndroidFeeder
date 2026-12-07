@@ -35,6 +35,7 @@ data class ChannelStatus(
     val statusClass: String = "ok",
     val quality: String = "—",
     val traffic: List<Int> = emptyList(),
+    val fault: String = "",
 )
 
 @Serializable

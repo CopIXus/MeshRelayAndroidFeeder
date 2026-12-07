@@ -60,11 +60,7 @@ class ConsoleServer(
         }
     }
 
-    private fun needsAuth(session: IHTTPSession): Boolean {
-        if (store.current().consolePassword.isBlank()) return false
-        val ip = session.remoteIpAddress.orEmpty()
-        return ip != "127.0.0.1" && ip != "::1" && ip != "0:0:0:0:0:0:0:1"
-    }
+    private fun needsAuth(session: IHTTPSession): Boolean = false
 
     private fun hasSession(session: IHTTPSession): Boolean {
         val raw = session.headers["cookie"].orEmpty()

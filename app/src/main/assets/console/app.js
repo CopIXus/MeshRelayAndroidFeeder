@@ -149,6 +149,7 @@ function renderLive(st) {
   $('chCards').innerHTML = chans.map((c) =>
     `<div class="chcard"><div class="top"><b>${esc(c.name)}</b><span class="bd ${c.statusClass || ''}">${esc(c.status)}</span></div>` +
     `<div class="hint">${c.frequency_mhz ? c.frequency_mhz.toFixed(4) + ' MHz' : '—'} · calls ${c.calls || 0} · unit ${esc(c.last_unit_id || '—')} · ${esc(c.quality || '—')}</div>` +
+    (c.fault ? `<div class="ch-fault" title="${esc(c.fault)}"><span>${esc(c.fault)} · ${esc(c.fault)}</span></div>` : '') +
     `<canvas class="ch-wf" data-ch="${esc(c.id)}" width="320" height="28" aria-hidden="true"></canvas></div>`
   ).join('') || '<p class="hint">No channels configured.</p>';
 
@@ -157,7 +158,8 @@ function renderLive(st) {
     `<tr><td>${esc(c.name)}</td><td>${c.frequency_mhz ? c.frequency_mhz.toFixed(4) : '—'}</td>` +
     `<td><span class="bd ${c.statusClass || ''}">${esc(c.status)}</span></td><td>${c.calls || 0}</td>` +
     `<td>${esc(c.last_unit_id || '—')}</td><td>${esc(c.quality || '—')}</td><td>${esc(c.receiver_id || '—')}</td>` +
-    `<td><canvas class="ch-wf" data-ch="${esc(c.id)}" width="220" height="18" aria-hidden="true"></canvas></td></tr>`
+    `<td>${c.fault ? `<div class="ch-fault" title="${esc(c.fault)}"><span>${esc(c.fault)} · ${esc(c.fault)}</span></div>` : ''}` +
+    `<canvas class="ch-wf" data-ch="${esc(c.id)}" width="220" height="18" aria-hidden="true"></canvas></td></tr>`
   ).join('');
   $('chTable').innerHTML = head + body + '</tbody></table>';
   paintChannelSparks(chans);

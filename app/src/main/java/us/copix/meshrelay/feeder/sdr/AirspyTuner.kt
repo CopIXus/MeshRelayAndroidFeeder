@@ -37,6 +37,9 @@ class AirspyTuner(
 
     override fun iqSource(): String = status
 
+    override fun fault(): String =
+        if (status.contains("Msps") && !status.contains("failed")) "" else status
+
     override fun open() {
         val iface = (0 until device.interfaceCount)
             .map { device.getInterface(it) }

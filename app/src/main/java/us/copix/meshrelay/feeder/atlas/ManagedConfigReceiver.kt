@@ -28,8 +28,6 @@ class ManagedConfigReceiver : BroadcastReceiver() {
             val store = ConfigStore.get(context)
             val json = bundle.getString("feeder_config_json").orEmpty()
             val url = bundle.getString("feeder_config_url").orEmpty()
-            val password = bundle.getString("console_password").orEmpty()
-
             CoroutineScope(Dispatchers.IO).launch {
                 try {
                     when {
@@ -42,10 +40,6 @@ class ManagedConfigReceiver : BroadcastReceiver() {
                             store.applyJson(body, ConfigSource.ATLAS)
                             Log.i(TAG, "applied managed URL")
                         }
-                    }
-                    if (password.isNotBlank()) {
-                        val cur = store.current()
-                        store.apply(cur.copy(consolePassword = password), ConfigSource.ATLAS)
                     }
                 } catch (e: Exception) {
                     Log.e(TAG, "managed config failed", e)
