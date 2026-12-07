@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.util.Log
 import android.view.Menu
 import android.view.MenuItem
 import android.webkit.WebChromeClient
@@ -27,12 +28,20 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        binding = ActivityMainBinding.inflate(layoutInflater)
-        setContentView(binding.root)
+        try {
+            binding = ActivityMainBinding.inflate(layoutInflater)
+            setContentView(binding.root)
+        } catch (e: Exception) {
+            Log.e(TAG, "inflate failed", e)
+            finish()
+            return
+        }
 
-        FeederService.start(this)
-        usb.requestAll()
-        maybeRequestBatteryExemption()
+        try {
+            FeederService.start(this)
+        } catch (e: Exception) {
+            Log.e(TAG, "service start failed", e)
+        }
 
         binding.consoleWeb.settings.javaScriptEnabled = true
         binding.consoleWeb.settings.domStorageEnabled = true
@@ -40,11 +49,7 @@ class MainActivity : AppCompatActivity() {
         binding.consoleWeb.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val url = request?.url?.toString().orEmpty()
-                if (url.startsWith("http://127.0.0.1:8820") ||
-                    url.startsWith("http://localhost:8820") ||
-                    url.startsWith("http://127.0.0.1:8820/") ||
-                    url.startsWith("http://localhost:8820/")
-                ) {
+                if (url.startsWith("http://127.0.0.1:8820") || url.startsWith("http://localhost:8820")) {
                     return false
                 }
                 if (url.startsWith("http")) {
@@ -56,15 +61,36 @@ class MainActivity : AppCompatActivity() {
         }
         binding.bootHint.visibility = android.view.View.VISIBLE
         binding.consoleWeb.postDelayed({
-            binding.bootHint.visibility = android.view.View.GONE
-            binding.consoleWeb.loadUrl("http://127.0.0.1:8820/")
-            UpdateCoordinator.maybeAutoCheck(this)
+            try {
+                binding.bootHint.visibility = android.view.View.GONE
+                binding.consoleWeb.loadUrl("http://127.0.0.1:8820/")
+            } catch (e: Exception) {
+                Log.e(TAG, "webview load failed", e)
+            }
+            // Defer non-critical work so a USB/update failure cannot kill first paint.
+            binding.consoleWeb.postDelayed({
+                try {
+                    usb.requestAll()
+                } catch (_: Exception) {
+                }
+                try {
+                    maybeRequestBatteryExemption()
+                } catch (_: Exception) {
+                }
+                try {
+                    UpdateCoordinator.maybeAutoCheck(this)
+                } catch (_: Exception) {
+                }
+            }, 1500)
         }, 800)
     }
 
     override fun onResume() {
         super.onResume()
-        usb.requestAll()
+        try {
+            usb.requestAll()
+        } catch (_: Exception) {
+        }
     }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
@@ -95,8 +121,11 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (intent.action == android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED) {
-            usb.requestAll()
-            Toast.makeText(this, "USB device attached", Toast.LENGTH_SHORT).show()
+            try {
+                usb.requestAll()
+                Toast.makeText(this, "USB device attached", Toast.LENGTH_SHORT).show()
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -111,5 +140,9 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Exception) {
             }
         }
+    }
+
+    companion object {
+        private const val TAG = "MainActivity"
     }
 }

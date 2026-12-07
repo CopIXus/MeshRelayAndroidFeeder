@@ -83,14 +83,40 @@ class FeederEngine(private val context: Context) {
 
     fun start() {
         startedAt = System.currentTimeMillis()
-        usbReceiver = usb.registerAttach {
-            scope.launch { rebuild("usb-change") }
+        try {
+            usbReceiver = usb.registerAttach {
+                scope.launch {
+                    try {
+                        rebuild("usb-change")
+                    } catch (e: Exception) {
+                        Log.e(TAG, "usb-change rebuild failed", e)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "USB register failed", e)
         }
-        usb.requestAll()
+        try {
+            usb.requestAll()
+        } catch (e: Exception) {
+            Log.e(TAG, "USB requestAll failed", e)
+        }
         store.addListener { cfg ->
-            scope.launch { applyConfig(cfg, "store") }
+            scope.launch {
+                try {
+                    applyConfig(cfg, "store")
+                } catch (e: Exception) {
+                    Log.e(TAG, "store applyConfig failed", e)
+                }
+            }
         }
-        scope.launch { applyConfig(store.current(), "start") }
+        scope.launch {
+            try {
+                applyConfig(store.current(), "start")
+            } catch (e: Exception) {
+                Log.e(TAG, "start applyConfig failed", e)
+            }
+        }
         loopJob = scope.launch { runLoop() }
     }
 
@@ -110,6 +136,12 @@ class FeederEngine(private val context: Context) {
     fun snapshot(): StatusSnapshot {
         val cfg = store.current()
         val now = System.currentTimeMillis()
+        val usbDevices = try {
+            usb.listAll()
+        } catch (e: Exception) {
+            Log.w(TAG, "usb listAll failed", e)
+            emptyList()
+        }
         val chans = cfg.channels.map { ch ->
             val rt = channelRuntime[ch.id]
             val assigned = assignment.channels.find { it.channelId == ch.id }
@@ -171,7 +203,7 @@ class FeederEngine(private val context: Context) {
             sessions = sess,
             digital = digitalStatus,
             receivers = rx,
-            usb = usb.listAll(),
+            usb = usbDevices,
             system = systemStatus(cfg),
             assignment = assignment,
             paused = paused.get(),
@@ -216,18 +248,44 @@ class FeederEngine(private val context: Context) {
 
     private suspend fun applyConfig(cfg: FeederConfig, reason: String) {
         Log.i(TAG, "applyConfig reason=$reason channels=${cfg.channels.size}")
-        tak.apply(cfg.tak)
+        try {
+            tak.apply(cfg.tak)
+        } catch (e: Exception) {
+            Log.w(TAG, "tak apply failed", e)
+        }
         rebuild(reason)
     }
 
     private suspend fun rebuild(reason: String) {
         val cfg = store.current()
-        val devices = usb.list()
-        assignment = Planner.plan(cfg, devices)
-        closeTunersNotNeeded()
-        openAssignedTuners(cfg)
-        rebuildRuntimes(cfg)
-        rebuildSessions(cfg)
+        val devices = try {
+            usb.list()
+        } catch (e: Exception) {
+            Log.w(TAG, "usb list failed", e)
+            emptyList()
+        }
+        try {
+            assignment = Planner.plan(cfg, devices)
+        } catch (e: Exception) {
+            Log.e(TAG, "planner failed", e)
+            assignment = Assignment(notes = listOf("Planner error: ${e.message}"))
+        }
+        try {
+            closeTunersNotNeeded()
+            openAssignedTuners(cfg)
+        } catch (e: Exception) {
+            Log.e(TAG, "tuner open failed", e)
+        }
+        try {
+            rebuildRuntimes(cfg)
+        } catch (e: Exception) {
+            Log.e(TAG, "runtime rebuild failed", e)
+        }
+        try {
+            rebuildSessions(cfg)
+        } catch (e: Exception) {
+            Log.e(TAG, "session rebuild failed", e)
+        }
         digitalStatus = DigitalStatus(
             enabled = cfg.digital.enabled,
             receiving = assignment.receivers.any { it.status == "In use" },
