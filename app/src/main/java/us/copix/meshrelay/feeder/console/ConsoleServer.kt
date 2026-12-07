@@ -36,6 +36,13 @@ class ConsoleServer(
                 path == "/logout" -> handleLogout(session)
                 path.startsWith("/api/") -> auth(session) { serveApi(path, session) }
                 path.startsWith("/assets/") -> asset(path.removePrefix("/assets/"))
+                path == "/about" -> {
+                    if (!authed(session) && store.current().consolePassword.isNotBlank()) {
+                        asset("login.html")
+                    } else {
+                        asset("about.html")
+                    }
+                }
                 path == "/" || path.isEmpty() -> {
                     if (!authed(session) && store.current().consolePassword.isNotBlank()) {
                         asset("login.html")

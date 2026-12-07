@@ -40,7 +40,11 @@ class MainActivity : AppCompatActivity() {
         binding.consoleWeb.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val url = request?.url?.toString().orEmpty()
-                if (url.startsWith("http://127.0.0.1:8820") || url.startsWith("http://localhost:8820")) {
+                if (url.startsWith("http://127.0.0.1:8820") ||
+                    url.startsWith("http://localhost:8820") ||
+                    url.startsWith("http://127.0.0.1:8820/") ||
+                    url.startsWith("http://localhost:8820/")
+                ) {
                     return false
                 }
                 if (url.startsWith("http")) {

@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>About · Mesh Relay Feeder</title>
+<link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<div class="wrap about-page">
+  <header class="about-top">
+    <a href="/" class="pill linkpill">← Back</a>
+    <span class="pill"><span class="dot ok"></span> About</span>
+  </header>
+
+  <section class="about-hero card">
+    <img class="about-logo" src="/assets/logo.png" alt="Mesh Relay Android Feeder">
+    <h1>Mesh Relay Feeder</h1>
+    <p class="about-ver" id="aboutVer">…</p>
+    <p class="about-tag">Receive-only SDR client for MeshRelay Server. Demodulates on this device, then feeds LMR gateways over MRS1.</p>
+    <p class="about-badge">Receive only</p>
+  </section>
+
+  <h3 class="sect about-sect">Source</h3>
+  <a class="about-link card" href="https://github.com/CopIXus/MeshRelayAndroidFeeder" target="_blank" rel="noopener">
+    <div>
+      <strong>This project</strong>
+      <span>github.com/CopIXus/MeshRelayAndroidFeeder</span>
+    </div>
+    <em>Open</em>
+  </a>
+  <a class="about-link card" href="https://github.com/RyanR3/MeshRelayServer" target="_blank" rel="noopener">
+    <div>
+      <strong>MeshRelay Server</strong>
+      <span>github.com/RyanR3/MeshRelayServer</span>
+    </div>
+    <em>Open</em>
+  </a>
+
+  <h3 class="sect about-sect">License</h3>
+  <section class="card about-license">
+    <p class="about-lic-title">PolyForm Noncommercial 1.0.0</p>
+    <p>Free to use. You may not charge for this software.</p>
+    <p class="hint">Required Notice: Copyright CopIX (<a href="https://copix.us" target="_blank" rel="noopener">https://copix.us</a>)</p>
+    <p class="hint">Full terms ship with the app as <code>LICENSE</code> and at polyformproject.org.</p>
+  </section>
+</div>
+<script>
+(async () => {
+  try {
+    const r = await fetch('/api/system');
+    if (r.ok) {
+      const sys = await r.json();
+      const el = document.getElementById('aboutVer');
+      if (el && sys.version) el.textContent = 'v' + sys.version;
+    }
+  } catch (_) {}
+})();
+</script>
+</body>
+</html>

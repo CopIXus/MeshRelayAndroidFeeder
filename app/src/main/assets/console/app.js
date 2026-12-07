@@ -320,16 +320,6 @@ function wire() {
   };
   $('pauseBtn').onclick = () => api('/api/pause', { method: 'POST' }).then(refresh);
   $('resumeBtn').onclick = () => api('/api/resume', { method: 'POST' }).then(refresh);
-  $('aboutLink').onclick = (e) => {
-    e.preventDefault();
-    alert(
-      'Mesh Relay Android Feeder\n\n' +
-        'This project:\nhttps://github.com/CopIXus/MeshRelayAndroidFeeder\n\n' +
-        'MeshRelay Server:\nhttps://github.com/RyanR3/MeshRelayServer\n\n' +
-        'Free to use. You may not charge for this software.\n' +
-        'PolyForm Noncommercial 1.0.0\n\nReceive only.'
-    );
-  };
 }
 
 async function boot() {
