@@ -51,13 +51,6 @@ input,select,textarea{width:100%;padding:8px 10px;border-radius:8px;border:1px s
 .chcard .top{display:flex;justify-content:space-between;gap:8px;align-items:center;position:relative;z-index:1}
 .chcard .hint{position:relative;z-index:1}
 .chcard .ch-wf{display:block;width:100%;height:28px;margin-top:8px;border-radius:6px;background:#0a0e14}
-.wf-row{display:flex;gap:0;align-items:stretch;border:1px solid #243041;border-radius:8px;overflow:hidden;background:#000;margin-top:8px}
-.wf-gutter{flex:0 0 132px;max-width:38vw;background:#0e141d;border-right:1px solid #243041;display:flex;flex-direction:column}
-.wf-gutter>div{flex:1;display:flex;align-items:center;padding:0 8px;font-size:11px;font-weight:700;color:var(--muted);border-bottom:1px solid #243041;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:22px}
-.wf-gutter>div.open{color:var(--accent)}
-.wf-gutter>div:last-child{border-bottom:0}
-.wfwrap{flex:1;min-width:0}
-.wf{width:100%;height:auto;display:block;background:#000;vertical-align:top}
 table .ch-wf{display:block;width:100%;height:18px;border-radius:4px;background:#0a0e14;margin-top:4px}
 .savebar{position:sticky;bottom:0;background:linear-gradient(180deg,transparent,var(--bg) 28%);padding:12px 0 4px;margin-top:8px}
 .save-primary{background:var(--accent);color:#062014}

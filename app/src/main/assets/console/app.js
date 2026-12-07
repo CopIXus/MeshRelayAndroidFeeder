@@ -84,40 +84,6 @@ function paintChannelSparks(channels) {
   });
 }
 
-function paintWaterfall(channels) {
-  const canvas = $('wf');
-  if (!canvas) return;
-  const rows = channels || [];
-  const rowPx = Math.max(22, Math.min(28, Math.floor(180 / Math.max(rows.length, 1))));
-  const h = Math.max(48, rows.length * rowPx);
-  const w = canvas.clientWidth || 900;
-  if (canvas.width !== w) canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
-  ctx.fillStyle = '#000';
-  ctx.fillRect(0, 0, w, h);
-  rows.forEach((c, ri) => {
-    const traf = c.traffic || [];
-    const rowH = h / Math.max(rows.length, 1);
-    const y = ri * rowH;
-    const n = traf.length || 1;
-    for (let i = 0; i < n; i++) {
-      const v = traf[i] || 0;
-      ctx.fillStyle = WF_COLORS[Math.min(2, v)] || WF_COLORS[0];
-      const x = (i / n) * w;
-      ctx.fillRect(x, y, (w / n) + 0.5, rowH);
-    }
-  });
-  const gutter = $('wfGutter');
-  if (gutter) {
-    gutter.innerHTML = rows.map((c) =>
-      `<div class="${c.tone_open ? 'open' : ''}">${esc(c.name)}${c.tone_open ? ' · open' : ''}</div>`
-    ).join('');
-    gutter.style.minHeight = h + 'px';
-  }
-}
-
 function renderLive(st) {
   const sys = st.system || {};
   $('htitle').textContent = (cfg && cfg.ui_title) || 'Mesh Relay Feeder';
@@ -173,7 +139,6 @@ function renderLive(st) {
     `<td><canvas class="ch-wf" data-ch="${esc(c.id)}" width="220" height="18" aria-hidden="true"></canvas></td></tr>`
   ).join('');
   $('chTable').innerHTML = head + body + '</tbody></table>';
-  paintWaterfall(chans);
   paintChannelSparks(chans);
 
   if ($('cfgSource')) {
