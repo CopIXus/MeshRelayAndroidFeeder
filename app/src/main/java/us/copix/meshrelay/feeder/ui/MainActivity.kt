@@ -15,6 +15,9 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import us.copix.meshrelay.feeder.R
 import us.copix.meshrelay.feeder.databinding.ActivityMainBinding
 import us.copix.meshrelay.feeder.service.FeederService
@@ -36,6 +39,15 @@ class MainActivity : AppCompatActivity() {
             finish()
             return
         }
+
+        // Keep chrome clear of the system notification bar; WebView content stays below it.
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        ViewCompat.setOnApplyWindowInsetsListener(binding.root) { view, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
+        binding.root.requestApplyInsets()
 
         try {
             FeederService.start(this)
@@ -103,7 +115,11 @@ class MainActivity : AppCompatActivity() {
     override fun onOptionsItemSelected(item: MenuItem): Boolean {
         return when (item.itemId) {
             1 -> {
-                startActivity(Intent(this, AboutActivity::class.java))
+                // Same in-console About tab as Live/Setup — no separate back-stack page.
+                binding.consoleWeb.evaluateJavascript(
+                    "window.setView && window.setView('about'); location.hash='about';",
+                    null,
+                )
                 true
             }
             2 -> {

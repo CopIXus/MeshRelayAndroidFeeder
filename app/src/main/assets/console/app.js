@@ -14,10 +14,26 @@ async function api(path, opts = {}) {
 }
 
 function setView(v) {
+  if (v !== 'live' && v !== 'setup' && v !== 'about') v = 'live';
   $('viewLive').classList.toggle('hide', v !== 'live');
   $('viewSetup').classList.toggle('hide', v !== 'setup');
+  $('viewAbout').classList.toggle('hide', v !== 'about');
   document.querySelectorAll('[data-nav]').forEach((b) => b.classList.toggle('active', b.dataset.nav === v));
   localStorage.setItem(VIEW_KEY, v);
+  if (location.hash.replace(/^#/, '') !== v) {
+    try { history.replaceState(null, '', '#' + v); } catch (_) {}
+  }
+  if (v === 'about') fillAbout();
+  const content = $('content');
+  if (content) content.scrollTop = 0;
+}
+window.setView = setView;
+
+function fillAbout() {
+  const el = $('aboutVer');
+  if (!el) return;
+  const ver = ($('hver') && $('hver').textContent) || '';
+  el.textContent = ver ? ('v' + String(ver).replace(/^v/i, '')) : '…';
 }
 
 function tile(cls, title, value, sub) {
@@ -34,6 +50,68 @@ function sdrTile(usb) {
     return ['warn', 'SDR', 'USB seen', all.map((u) => u.name || ((u.vendorId||0).toString(16)+':'+((u.productId||0).toString(16)))).join(', ') + ' — not a known SDR'];
   }
   return ['bad', 'SDR', '0 USB', 'plug in a stick (OTG + powered hub)'];
+}
+
+const WF_COLORS = ['#1a1f28', '#2a364a', '#3dd68c'];
+
+function paintSpark(canvas, traf) {
+  if (!canvas) return;
+  const w = Math.max(1, canvas.clientWidth || canvas.width || 220);
+  const h = canvas.height || 28;
+  if (canvas.width !== w) canvas.width = w;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.fillStyle = '#0a0e14';
+  ctx.fillRect(0, 0, w, h);
+  const n = (traf && traf.length) || 1;
+  for (let i = 0; i < n; i++) {
+    const v = (traf && traf[i]) || 0;
+    ctx.fillStyle = WF_COLORS[Math.min(2, v)] || WF_COLORS[0];
+    const x = (i / n) * w;
+    ctx.fillRect(x, 0, (w / n) + 0.5, h);
+  }
+}
+
+function paintChannelSparks(channels) {
+  const byId = {};
+  (channels || []).forEach((c) => { byId[c.id] = c.traffic || []; });
+  document.querySelectorAll('canvas.ch-wf[data-ch]').forEach((el) => {
+    paintSpark(el, byId[el.dataset.ch] || []);
+  });
+}
+
+function paintWaterfall(channels) {
+  const canvas = $('wf');
+  if (!canvas) return;
+  const rows = channels || [];
+  const rowPx = Math.max(22, Math.min(28, Math.floor(180 / Math.max(rows.length, 1))));
+  const h = Math.max(48, rows.length * rowPx);
+  const w = canvas.clientWidth || 900;
+  if (canvas.width !== w) canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, w, h);
+  rows.forEach((c, ri) => {
+    const traf = c.traffic || [];
+    const rowH = h / Math.max(rows.length, 1);
+    const y = ri * rowH;
+    const n = traf.length || 1;
+    for (let i = 0; i < n; i++) {
+      const v = traf[i] || 0;
+      ctx.fillStyle = WF_COLORS[Math.min(2, v)] || WF_COLORS[0];
+      const x = (i / n) * w;
+      ctx.fillRect(x, y, (w / n) + 0.5, rowH);
+    }
+  });
+  const gutter = $('wfGutter');
+  if (gutter) {
+    gutter.innerHTML = rows.map((c) =>
+      `<div class="${c.tone_open ? 'open' : ''}">${esc(c.name)}${c.tone_open ? ' · open' : ''}</div>`
+    ).join('');
+    gutter.style.minHeight = h + 'px';
+  }
 }
 
 function renderLive(st) {
@@ -68,19 +146,23 @@ function renderLive(st) {
     (r.sample_drops ? ` · drops ${r.sample_drops}` : '') + `</em></div>`
   ).join('') : '<span class="hint">No receivers yet. Plug in SDRs or add channels in Setup.</span>';
 
-  const chans = st.channels || [];
+  const chans = (st.channels || []).slice().sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
   $('chCards').innerHTML = chans.map((c) =>
     `<div class="chcard"><div class="top"><b>${esc(c.name)}</b><span class="bd ${c.statusClass || ''}">${esc(c.status)}</span></div>` +
-    `<div class="hint">${c.frequency_mhz ? c.frequency_mhz.toFixed(4) + ' MHz' : '—'} · calls ${c.calls || 0} · ${esc(c.quality || '—')}</div></div>`
+    `<div class="hint">${c.frequency_mhz ? c.frequency_mhz.toFixed(4) + ' MHz' : '—'} · calls ${c.calls || 0} · unit ${esc(c.last_unit_id || '—')} · ${esc(c.quality || '—')}</div>` +
+    `<canvas class="ch-wf" data-ch="${esc(c.id)}" width="320" height="28" aria-hidden="true"></canvas></div>`
   ).join('') || '<p class="hint">No channels configured.</p>';
 
-  const head = '<table><thead><tr><th>Name</th><th>MHz</th><th>Status</th><th>Calls</th><th>Unit</th><th>Quality</th><th>Receiver</th></tr></thead><tbody>';
+  const head = '<table><thead><tr><th>Name</th><th>MHz</th><th>Status</th><th>Calls</th><th>Unit</th><th>Quality</th><th>Receiver</th><th>Traffic</th></tr></thead><tbody>';
   const body = chans.map((c) =>
     `<tr><td>${esc(c.name)}</td><td>${c.frequency_mhz ? c.frequency_mhz.toFixed(4) : '—'}</td>` +
     `<td><span class="bd ${c.statusClass || ''}">${esc(c.status)}</span></td><td>${c.calls || 0}</td>` +
-    `<td>${esc(c.last_unit_id || '—')}</td><td>${esc(c.quality || '—')}</td><td>${esc(c.receiver_id || '—')}</td></tr>`
+    `<td>${esc(c.last_unit_id || '—')}</td><td>${esc(c.quality || '—')}</td><td>${esc(c.receiver_id || '—')}</td>` +
+    `<td><canvas class="ch-wf" data-ch="${esc(c.id)}" width="220" height="18" aria-hidden="true"></canvas></td></tr>`
   ).join('');
   $('chTable').innerHTML = head + body + '</tbody></table>';
+  paintWaterfall(chans);
+  paintChannelSparks(chans);
 
   if ($('cfgSource')) {
     const when = sys.config_applied_at ? new Date(sys.config_applied_at).toLocaleString() : 'never';
@@ -266,6 +348,7 @@ function collectConfig() {
 async function refresh() {
   const st = await api('/api/status');
   renderLive(st);
+  if (!$('viewAbout').classList.contains('hide')) fillAbout();
 }
 
 async function loadConfig() {
@@ -275,6 +358,10 @@ async function loadConfig() {
 
 function wire() {
   document.querySelectorAll('[data-nav]').forEach((b) => b.addEventListener('click', () => setView(b.dataset.nav)));
+  window.addEventListener('hashchange', () => {
+    const hash = (location.hash || '').replace(/^#/, '').toLowerCase();
+    if (hash === 'about' || hash === 'setup' || hash === 'live') setView(hash);
+  });
   document.querySelectorAll('.cl > h2').forEach((h) => h.addEventListener('click', () => h.parentElement.classList.toggle('open')));
   $('expandAll').onclick = () => document.querySelectorAll('.cl').forEach((c) => c.classList.add('open'));
   $('collapseAll').onclick = () => document.querySelectorAll('.cl').forEach((c) => c.classList.remove('open'));
@@ -334,9 +421,23 @@ function wire() {
   $('resumeBtn').onclick = () => api('/api/resume', { method: 'POST' }).then(refresh);
 }
 
+function initialView() {
+  const hash = (location.hash || '').replace(/^#/, '').toLowerCase();
+  if (hash === 'about' || hash === 'setup' || hash === 'live') return hash;
+  const q = new URLSearchParams(location.search).get('view');
+  if (q === 'about' || q === 'setup' || q === 'live') return q;
+  const saved = localStorage.getItem(VIEW_KEY);
+  if (saved === 'about' || saved === 'setup' || saved === 'live') return saved;
+  return 'live';
+}
+
 async function boot() {
   wire();
-  setView(localStorage.getItem(VIEW_KEY) === 'setup' ? 'setup' : 'live');
+  window.addEventListener('resize', () => {
+    // Re-paint from last status on next refresh; force a quick redraw if Live is visible.
+    if (!$('viewLive').classList.contains('hide')) refresh().catch(() => {});
+  });
+  setView(initialView());
   await loadConfig();
   await refresh();
   timer = setInterval(refresh, 2000);

@@ -75,11 +75,16 @@ class FeederEngine(private val context: Context) {
         var airtimeMs: Long = 0,
         var lastUnitId: String = "",
         var quality: String = "—",
-        val traffic: IntArray = IntArray(600),
+        val traffic: IntArray = IntArray(TRAFFIC_HISTORY_SEC),
         var trafficIdx: Int = 0,
+        var lastTrafficSec: Long = 0L,
         var gapMaxMs: Long = 0,
         var lastAudioAt: Long = 0,
-    )
+        var lastSentAt: Long = 0L,
+    ) {
+        /** Chronological 10-minute bins (oldest first). Pads with zeros until history fills. */
+        fun orderedTraffic(): List<Int> = traffic.toList()
+    }
 
     fun start() {
         startedAt = System.currentTimeMillis()
@@ -169,7 +174,7 @@ class FeederEngine(private val context: Context) {
                 status = status.first,
                 statusClass = status.second,
                 quality = rt?.quality ?: "—",
-                traffic = rt?.traffic?.toList() ?: emptyList(),
+                traffic = rt?.orderedTraffic() ?: emptyList(),
             )
         }
         val sess = sessions.map { (key, c) ->
@@ -474,12 +479,26 @@ class FeederEngine(private val context: Context) {
             }
         }
 
-        // Traffic bins once per second-ish via index walk.
+        sampleTraffic(now)
+    }
+
+    /** 1 Hz traffic history: 0 idle, 1 heard recently, 2 tone-open / actively gated (Linux parity). */
+    private fun sampleTraffic(now: Long) {
+        val sec = now / 1000L
         channelRuntime.values.forEach { rt ->
-            if (now / 1000 != (now - 20) / 1000) {
-                rt.traffic[rt.trafficIdx % rt.traffic.size] = if (rt.toneOpen || now - rt.lastHeardAt < 1000) 1 else 0
-                rt.trafficIdx++
+            if (rt.lastTrafficSec == sec) return@forEach
+            rt.lastTrafficSec = sec
+            val v = when {
+                rt.toneOpen -> 2
+                rt.lastSentAt > 0 && now - rt.lastSentAt < 1000L -> 2
+                rt.lastHeardAt > 0 && now - rt.lastHeardAt < 3000L -> 1
+                rt.lastAudioAt > 0 && now - rt.lastAudioAt < 3000L -> 1
+                else -> 0
             }
+            // Oldest → left, newest → right (same as Linux feeder).
+            System.arraycopy(rt.traffic, 1, rt.traffic, 0, rt.traffic.size - 1)
+            rt.traffic[rt.traffic.size - 1] = v
+            rt.trafficIdx = (rt.trafficIdx + 1).coerceAtMost(rt.traffic.size)
         }
     }
 
@@ -538,15 +557,21 @@ class FeederEngine(private val context: Context) {
     }
 
     private fun sendToChannel(channelId: String, opus: ByteArray) {
+        val rt = channelRuntime[channelId]
         sessions.forEach { (key, client) ->
             if (key.contains("|$channelId|")) {
+                val before = client.sent()
                 client.sendOpus(opus)
+                if (client.sent() > before) {
+                    rt?.lastSentAt = System.currentTimeMillis()
+                }
             }
         }
     }
 
     companion object {
         private const val TAG = "FeederEngine"
+        private const val TRAFFIC_HISTORY_SEC = 600 // 10 minutes
         @Volatile private var instance: FeederEngine? = null
 
         fun get(context: Context): FeederEngine {

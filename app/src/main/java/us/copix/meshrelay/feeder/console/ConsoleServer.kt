@@ -34,7 +34,7 @@ class ConsoleServer(
             when {
                 path.startsWith("/api/") -> serveApi(path, session)
                 path.startsWith("/assets/") -> asset(path.removePrefix("/assets/"))
-                path == "/about" -> asset("about.html")
+                path == "/about" -> redirectAbout()
                 path == "/login" || path == "/logout" -> redirectHome()
                 path == "/" || path.isEmpty() -> asset("index.html")
                 else -> newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "not found")
@@ -101,6 +101,12 @@ class ConsoleServer(
     private fun redirectHome(): Response {
         val resp = newFixedLengthResponse(Response.Status.REDIRECT, MIME_HTML, "")
         resp.addHeader("Location", "/")
+        return resp
+    }
+
+    private fun redirectAbout(): Response {
+        val resp = newFixedLengthResponse(Response.Status.REDIRECT, MIME_HTML, "")
+        resp.addHeader("Location", "/#about")
         return resp
     }
 

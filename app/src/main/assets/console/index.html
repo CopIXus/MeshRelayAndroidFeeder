@@ -2,23 +2,26 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Mesh Relay Feeder</title>
 <link rel="stylesheet" href="/assets/style.css">
 </head>
 <body>
-<div class="wrap">
-<header>
+<div class="app">
+<header class="topbar" id="topbar">
+<div class="topbar-inner">
 <div class="blogs"><img src="/assets/logo.png" alt=""></div>
 <div class="ht"><h1 id="htitle">Mesh Relay Feeder</h1><small><span id="hver"></span> · <span id="up"></span></small></div>
 <nav class="topnav" aria-label="Views">
 <button type="button" class="navbtn active" data-nav="live">Live</button>
 <button type="button" class="navbtn" data-nav="setup">Setup</button>
+<button type="button" class="navbtn" data-nav="about">About</button>
 </nav>
-<a href="/about" class="pill linkpill">About</a>
 <span class="pill"><span id="hdot" class="dot"></span><span id="hstate">…</span></span>
+</div>
 </header>
 
+<main class="content" id="content">
 <div id="viewLive">
 <section id="attention" class="attention hide" aria-live="polite"></section>
 <section class="card">
@@ -28,6 +31,11 @@
 <h3 class="sect">Channels</h3>
 <div class="phones" id="chCards"></div>
 <div class="tablewrap" id="chTable"></div>
+<h3 class="sect">Traffic <span class="hint">(10 min · dark idle · blue heard · green open/sent)</span></h3>
+<div class="wf-row">
+<div class="wf-gutter" id="wfGutter" aria-hidden="true"></div>
+<div class="wfwrap"><canvas id="wf" class="wf" width="900" height="120" aria-label="Channel traffic waterfall"></canvas></div>
+</div>
 </section>
 </div>
 
@@ -111,11 +119,46 @@
 </div>
 </div></section>
 
-<div class="row" style="position:sticky;bottom:8px;background:var(--bg);padding:8px 0">
-<button type="button" class="s" id="saveCfg" style="background:var(--accent);color:#062014">Save</button>
+<div class="row savebar">
+<button type="button" class="s save-primary" id="saveCfg">Save</button>
 <button type="button" class="s" id="discardCfg">Discard</button>
 </div>
 </div>
+
+<div id="viewAbout" class="hide about-page">
+  <section class="about-hero card">
+    <img class="about-logo" src="/assets/logo.png" alt="Mesh Relay Android Feeder">
+    <h1>Mesh Relay Feeder</h1>
+    <p class="about-ver" id="aboutVer">…</p>
+    <p class="about-tag">Receive-only SDR client for MeshRelay Server. Demodulates on this device, then feeds LMR gateways over MRS1.</p>
+    <p class="about-badge">Receive only</p>
+  </section>
+
+  <h3 class="sect about-sect">Source</h3>
+  <a class="about-link card" href="https://github.com/CopIXus/MeshRelayAndroidFeeder" target="_blank" rel="noopener">
+    <div>
+      <strong>This project</strong>
+      <span>github.com/CopIXus/MeshRelayAndroidFeeder</span>
+    </div>
+    <em>Open</em>
+  </a>
+  <a class="about-link card" href="https://github.com/RyanR3/MeshRelayServer" target="_blank" rel="noopener">
+    <div>
+      <strong>MeshRelay Server</strong>
+      <span>github.com/RyanR3/MeshRelayServer</span>
+    </div>
+    <em>Open</em>
+  </a>
+
+  <h3 class="sect about-sect">License</h3>
+  <section class="card about-license">
+    <p class="about-lic-title">PolyForm Noncommercial 1.0.0</p>
+    <p>Free to use. You may not charge for this software.</p>
+    <p class="hint">Required Notice: Copyright CopIX (<a href="https://copix.us" target="_blank" rel="noopener">https://copix.us</a>)</p>
+    <p class="hint">Full terms ship with the app as <code>LICENSE</code> and at polyformproject.org.</p>
+  </section>
+</div>
+</main>
 </div>
 <script src="/assets/app.js"></script>
 </body>
