@@ -1,10 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- RTL2832U / Nooelec NESDR -->
+    <!-- RTL2832U / RTL2838 family -->
     <usb-device vendor-id="2655" product-id="10290" /> <!-- 0bda:2832 -->
     <usb-device vendor-id="2655" product-id="10296" /> <!-- 0bda:2838 -->
-    <!-- Airspy Mini -->
+    <!-- Terratec / OEM RTL sticks -->
+    <usb-device vendor-id="3277" product-id="169" />   <!-- 0ccd:00a9 -->
+    <usb-device vendor-id="3277" product-id="179" />   <!-- 0ccd:00b3 -->
+    <usb-device vendor-id="3277" product-id="211" />   <!-- 0ccd:00d3 -->
+    <usb-device vendor-id="3277" product-id="215" />   <!-- 0ccd:00d7 -->
+    <usb-device vendor-id="8013" product-id="47107" /> <!-- 1f4d:b803 -->
+    <usb-device vendor-id="8013" product-id="51203" /> <!-- 1f4d:c803 -->
+    <!-- Airspy Mini / R2 -->
     <usb-device vendor-id="7504" product-id="24737" /> <!-- 1d50:60a1 -->
-    <!-- Airspy R2 -->
     <usb-device vendor-id="7504" product-id="24738" /> <!-- 1d50:60a2 -->
+    <!-- HackRF -->
+    <usb-device vendor-id="7504" product-id="24713" /> <!-- 1d50:6089 -->
 </resources>

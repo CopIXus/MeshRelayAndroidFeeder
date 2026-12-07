@@ -5,7 +5,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
@@ -16,24 +15,23 @@ class UsbInventory(context: Context) {
     private val app = context.applicationContext
     private val manager = app.getSystemService(Context.USB_SERVICE) as UsbManager
 
-    fun list(): List<UsbDeviceInfo> {
+    /** Supported SDR sticks only (used by the planner). */
+    fun list(): List<UsbDeviceInfo> = listAll().filter { it.supported }
+
+    /** Every attached USB device — unsupported ones help debug hubs / wrong PIDs. */
+    fun listAll(): List<UsbDeviceInfo> {
         return manager.deviceList.values
-            .filter { isSupported(it) }
-            .mapIndexed { index, d ->
-                val profile = Profiles.fromUsb(d.vendorId, d.productId)
-                UsbDeviceInfo(
-                    id = d.deviceName.substringAfterLast('/').ifBlank { index.toString() },
-                    name = deviceName(d),
-                    serial = safeSerial(d),
-                    vendorId = d.vendorId,
-                    productId = d.productId,
-                    profile = profile.name,
-                )
-            }
-            .sortedBy { it.id }
+            .mapIndexed { index, d -> toInfo(d, index) }
+            .sortedWith(compareByDescending<UsbDeviceInfo> { it.supported }.thenBy { it.id })
     }
 
-    fun devices(): List<UsbDevice> = manager.deviceList.values.filter { isSupported(it) }
+    fun devices(): List<UsbDevice> = manager.deviceList.values.filter { isSupported(it.vendorId, it.productId) }
+
+    fun fingerprint(): String =
+        manager.deviceList.values
+            .map { "${it.deviceName}:${it.vendorId}:${it.productId}" }
+            .sorted()
+            .joinToString("|")
 
     fun hasPermission(device: UsbDevice): Boolean = manager.hasPermission(device)
 
@@ -43,7 +41,7 @@ class UsbInventory(context: Context) {
         } else {
             PendingIntent.FLAG_UPDATE_CURRENT
         }
-        val pi = PendingIntent.getBroadcast(app, 0, Intent(ACTION_USB_PERMISSION), flags)
+        val pi = PendingIntent.getBroadcast(app, device.deviceId, Intent(ACTION_USB_PERMISSION), flags)
         manager.requestPermission(device, pi)
     }
 
@@ -59,7 +57,14 @@ class UsbInventory(context: Context) {
                 when (intent?.action) {
                     UsbManager.ACTION_USB_DEVICE_ATTACHED,
                     UsbManager.ACTION_USB_DEVICE_DETACHED,
-                    ACTION_USB_PERMISSION -> onChange()
+                    ACTION_USB_PERMISSION -> {
+                        if (intent.action == UsbManager.ACTION_USB_DEVICE_ATTACHED ||
+                            intent.action == ACTION_USB_PERMISSION
+                        ) {
+                            requestAll()
+                        }
+                        onChange()
+                    }
                 }
             }
         }
@@ -84,27 +89,58 @@ class UsbInventory(context: Context) {
         }
     }
 
-    private fun isSupported(d: UsbDevice): Boolean {
-        val v = d.vendorId
-        val p = d.productId
-        return (v == 0x0bda && (p == 0x2832 || p == 0x2838)) ||
-            (v == 0x1d50 && (p == 0x60a1 || p == 0x60a2))
+    private fun toInfo(d: UsbDevice, index: Int): UsbDeviceInfo {
+        val supported = isSupported(d.vendorId, d.productId)
+        val profile = if (supported) Profiles.fromUsb(d.vendorId, d.productId).name else "unknown"
+        return UsbDeviceInfo(
+            id = d.deviceName.substringAfterLast('/').ifBlank { index.toString() },
+            name = deviceName(d, supported),
+            serial = safeSerial(d),
+            vendorId = d.vendorId,
+            productId = d.productId,
+            profile = profile,
+            supported = supported,
+        )
     }
 
-    private fun deviceName(d: UsbDevice): String = when {
+    companion object {
+        const val ACTION_USB_PERMISSION = "us.copix.meshrelay.feeder.USB_PERMISSION"
+
+        fun isSupported(vendorId: Int, productId: Int): Boolean {
+            val key = (vendorId shl 16) or (productId and 0xffff)
+            return SUPPORTED.contains(key)
+        }
+
+        // Realtek RTL2832U / RTL2838 + common tuner sticks, Airspy Mini/R2
+        private val SUPPORTED = setOf(
+            0x0bda2832, // RTL2832U
+            0x0bda2838, // RTL2838 DVB-T
+            0x0ccd00a9, // Terratec
+            0x0ccd00b3,
+            0x0ccd00d3,
+            0x0ccd00d7,
+            0x1f4db803,
+            0x1f4dc803,
+            0x1d5060a1, // Airspy Mini
+            0x1d5060a2, // Airspy R2
+            0x1d506089, // HackRF One (future / visible)
+        )
+    }
+
+    private fun deviceName(d: UsbDevice, supported: Boolean): String = when {
         d.vendorId == 0x1d50 && d.productId == 0x60a2 -> "Airspy R2"
         d.vendorId == 0x1d50 && d.productId == 0x60a1 -> "Airspy Mini"
+        d.vendorId == 0x1d50 && d.productId == 0x6089 -> "HackRF One"
+        d.vendorId == 0x0bda && (d.productId == 0x2832 || d.productId == 0x2838) -> "RTL-SDR"
+        supported && d.productName?.isNotBlank() == true -> d.productName!!
         d.productName?.isNotBlank() == true -> d.productName!!
-        else -> "RTL-SDR"
+        supported -> "RTL-SDR"
+        else -> "USB %04x:%04x".format(d.vendorId, d.productId)
     }
 
     private fun safeSerial(d: UsbDevice): String = try {
         d.serialNumber?.takeIf { it.isNotBlank() } ?: d.deviceName.substringAfterLast('/')
     } catch (_: SecurityException) {
         d.deviceName.substringAfterLast('/')
-    }
-
-    companion object {
-        const val ACTION_USB_PERMISSION = "us.copix.meshrelay.feeder.USB_PERMISSION"
     }
 }

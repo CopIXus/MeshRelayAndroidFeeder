@@ -24,6 +24,18 @@ function tile(cls, title, value, sub) {
   return `<div class="tile ${cls||''}"><span>${esc(title)}</span><b>${esc(value)}</b><span>${esc(sub||'')}</span></div>`;
 }
 
+function sdrTile(usb) {
+  const all = usb || [];
+  const sdrs = all.filter((u) => u.supported !== false);
+  if (sdrs.length) {
+    return ['ok', 'SDR', sdrs.length + ' stick' + (sdrs.length === 1 ? '' : 's'), sdrs.map((u) => u.name).join(', ')];
+  }
+  if (all.length) {
+    return ['warn', 'SDR', 'USB seen', all.map((u) => u.name || ((u.vendorId||0).toString(16)+':'+((u.productId||0).toString(16)))).join(', ') + ' — not a known SDR'];
+  }
+  return ['bad', 'SDR', '0 USB', 'plug in a stick (OTG + powered hub)'];
+}
+
 function renderLive(st) {
   const sys = st.system || {};
   $('htitle').textContent = (cfg && cfg.ui_title) || 'Mesh Relay Feeder';
@@ -44,7 +56,7 @@ function renderLive(st) {
   const open = (st.channels || []).filter((c) => c.tone_open).length;
   $('met').innerHTML =
     tile(sys.battery_charging ? 'ok' : 'warn', 'Power', sys.battery_charging ? 'charging' : 'battery', (sys.battery_pct >= 0 ? sys.battery_pct + '%' : '')) +
-    tile((st.usb || []).length ? 'ok' : 'bad', 'SDR', (st.usb || []).length + ' USB', (st.usb[0] && st.usb[0].name) || 'plug in a stick') +
+    tile(...sdrTile(st.usb || [])) +
     tile(open ? 'ok' : '', 'Tone open', open + ' / ' + (st.channels || []).length, 'active channels') +
     tile(online === totalS && totalS ? 'ok' : (online ? 'warn' : ''), 'Sessions', online + ' / ' + totalS, 'MeshRelay logins') +
     tile(st.digital && st.digital.receiving ? 'ok' : '', 'Digital', (st.digital && st.digital.detail) || 'off', st.digital && st.digital.last_talkgroup ? ('TG ' + st.digital.last_talkgroup) : '');

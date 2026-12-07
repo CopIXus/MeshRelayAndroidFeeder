@@ -78,6 +78,7 @@ data class UsbDeviceInfo(
     val vendorId: Int = 0,
     val productId: Int = 0,
     val profile: String = "rtlsdr",
+    val supported: Boolean = true,
 )
 
 @Serializable

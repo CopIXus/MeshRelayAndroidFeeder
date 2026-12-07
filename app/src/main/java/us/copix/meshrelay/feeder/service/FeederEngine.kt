@@ -171,7 +171,7 @@ class FeederEngine(private val context: Context) {
             sessions = sess,
             digital = digitalStatus,
             receivers = rx,
-            usb = usb.list(),
+            usb = usb.listAll(),
             system = systemStatus(cfg),
             assignment = assignment,
             paused = paused.get(),
@@ -356,10 +356,25 @@ class FeederEngine(private val context: Context) {
         channelRuntime.clear()
     }
 
+    @Volatile private var lastUsbFingerprint: String = ""
+
     private suspend fun runLoop() {
+        lastUsbFingerprint = usb.fingerprint()
+        var usbPoll = 0
         while (scope.isActive) {
             if (!paused.get()) {
                 tick()
+            }
+            usbPoll++
+            // Re-scan USB ~every 2s in case attach broadcasts are missed (hubs / OTG).
+            if (usbPoll >= 100) {
+                usbPoll = 0
+                val fp = usb.fingerprint()
+                if (fp != lastUsbFingerprint) {
+                    lastUsbFingerprint = fp
+                    usb.requestAll()
+                    rebuild("usb-poll")
+                }
             }
             delay(20)
         }

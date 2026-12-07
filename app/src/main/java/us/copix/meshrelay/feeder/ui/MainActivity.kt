@@ -62,6 +62,11 @@ class MainActivity : AppCompatActivity() {
         }, 800)
     }
 
+    override fun onResume() {
+        super.onResume()
+        usb.requestAll()
+    }
+
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
         menu.add(0, 1, 0, "About")
         menu.add(0, 2, 1, "Reload")

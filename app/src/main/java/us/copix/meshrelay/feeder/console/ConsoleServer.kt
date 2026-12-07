@@ -71,22 +71,22 @@ class ConsoleServer(
                 val merged = mergeSecrets(cur, incoming)
                 val source = if (session.headers["x-config-source"] == "phone") ConfigSource.PHONE else ConfigSource.WEB
                 store.apply(merged, source)
-                jsonOk(mapOf("ok" to true, "message" to "saved — applied in process"))
+                jsonOk(ApiOk(ok = true, message = "saved — applied in process"))
             }
             path == "/api/config/upload" && session.method == Method.POST -> {
                 val body = readBody(session)
                 store.applyJson(body, ConfigSource.WEB)
-                jsonOk(mapOf("ok" to true, "message" to "uploaded — applied in process"))
+                jsonOk(ApiOk(ok = true, message = "uploaded — applied in process"))
             }
             path == "/api/plan/preview" && session.method == Method.POST ->
-                jsonOk(engine.snapshot().assignment ?: emptyMap<String, Any>())
+                jsonOk(engine.snapshot().assignment)
             path == "/api/pause" && session.method == Method.POST -> {
                 engine.pause(true)
-                jsonOk(mapOf("ok" to true, "paused" to true))
+                jsonOk(ApiOk(ok = true, message = "paused", paused = true))
             }
             path == "/api/resume" && session.method == Method.POST -> {
                 engine.pause(false)
-                jsonOk(mapOf("ok" to true, "paused" to false))
+                jsonOk(ApiOk(ok = true, message = "resumed", paused = false))
             }
             path == "/api/system" && session.method == Method.GET ->
                 jsonOk(engine.snapshot().system)
@@ -203,3 +203,10 @@ class ConsoleServer(
         private const val TAG = "ConsoleServer"
     }
 }
+
+@kotlinx.serialization.Serializable
+data class ApiOk(
+    val ok: Boolean = true,
+    val message: String = "",
+    val paused: Boolean? = null,
+)
