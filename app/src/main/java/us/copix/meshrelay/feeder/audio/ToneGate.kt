@@ -89,11 +89,13 @@ private interface Detector {
 /**
  * FM noise squelch. Without a carrier the discriminator output is broadband noise; with one,
  * the band above voice (radios splatter-filter at 3 kHz) goes quiet. RMS of a 4th-order
- * Butterworth high-pass at ~4.5 kHz over 20 ms blocks, with hysteresis.
+ * Butterworth high-pass at ~4.5 kHz over 20 ms blocks, with hysteresis. On the S10+/Airspy
+ * an empty channel reads 0.23-0.33 and a quieting carrier ~0.02, so both limits sit below
+ * the noise floor (a close limit inside it latches the squelch open on noise).
  */
 class NoiseSquelch(sampleRate: Int) : Detector {
-    private val openBelow = 0.22
-    private val closeAbove = 0.32
+    private val openBelow = 0.15
+    private val closeAbove = 0.20
     private val needHits = 2
     private val needMiss = 3
     private val block = max(80, sampleRate / 50)
