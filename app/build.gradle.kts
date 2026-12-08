@@ -8,12 +8,23 @@ android {
     namespace = "us.copix.meshrelay.feeder"
     compileSdk = 35
 
+    signingConfigs {
+        // Same Android Debug key used for prior Atlas Local-apps builds (1.14).
+        create("release") {
+            val debugStore = file("${System.getProperty("user.home")}/.android/debug.keystore")
+            storeFile = debugStore
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     defaultConfig {
         applicationId = "com.copix.meshrelayandroidfeeder"
         minSdk = 28
         targetSdk = 35
-        versionCode = 16
-        versionName = "1.15"
+        versionCode = 17
+        versionName = "1.16"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         externalNativeBuild {
             cmake {
@@ -29,6 +40,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
