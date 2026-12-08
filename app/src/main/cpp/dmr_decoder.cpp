@@ -5,8 +5,8 @@
  *
  *   external fun nativeProcess(iq: FloatArray, sampleRate: Double, offsetHz: Double): Array<Any>
  *       Streaming; state is kept per Kotlin DmrDecoder instance. Returns Object[1 + R]:
- *         [0]      IntArray(6 * R), row r = { talkgroup, timeslot, radioId, encrypted,
- *                                            sync, pcmSampleCount }
+ *         [0]      IntArray(7 * R), row r = { talkgroup, timeslot, radioId, encrypted,
+ *                                            sync, pcmSampleCount, voiceErrs }
  *         [1 + r]  FloatArray PCM for row r, 16 kHz mono, [-1, 1]
  *       One row per timeslot with an active call or undelivered audio. With no call, R = 1
  *       and the row is { 0, 0, 0, 0, sync, 0 } with empty PCM.
@@ -67,7 +67,7 @@ constexpr int64_t kSyncHang = kDemodRate * 3 / 10;    // 300 ms
 constexpr size_t kMaxHeldPcm = 16000 * 3 / 2;         // 1.5 s waiting for talkgroup
 constexpr size_t kMaxHeldFrames = 18;                 // one superframe
 constexpr float kAmbeGain = 7.0f / 32768.0f;          // mbelib float -> [-1, 1]
-constexpr float kMaxSliceError = 0.25f;               // mean |v - level|, levels at +/-1, +/-1/3
+constexpr float kMaxSliceError = 0.55f;               // mean |v - level|; idle noise is higher, voice is not
 
 // ---------------------------------------------------------------------------
 // Sync patterns (48 bits). All symbols are +3 (dibit 01) or -3 (dibit 11).
@@ -147,26 +147,34 @@ int bitsToInt(const uint8_t* bits, int n) {
 }
 
 // ---------------------------------------------------------------------------
-// AMBE+2 72-bit frame -> mbelib ambe_fr[4][24]
+// AMBE+2 72-bit on-air frame -> mbelib ambe_fr[4][24]
 //
-// The transmitted frame is a 4 x 18 block interleave of the codeword
-//   C0 (24 bits, ambe_fr[0][23..0]), C1 (23, [1][22..0]), C2 (11, [2][10..0]), C3 (14, [3][13..0])
-// read in that order: transmitted bit k carries codeword bit (k % 4) * 18 + k / 4.
+// DMR does not use a rectangular 4x18 interleave. Each of the 36 dibits is
+// placed by the dsd schedule (rW/rX = high bit, rY/rZ = low bit). A rectangular
+// unpack still produces sound, but Golay sees a damaged codeword and the
+// vocoder speaks errors instead of the transmission.
 // ---------------------------------------------------------------------------
 void deinterleaveAmbe(const uint8_t* bits72, char fr[4][24]) {
+    static const int rW[36] = {
+        0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+        0, 1, 0, 1, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2,
+    };
+    static const int rX[36] = {
+        23, 10, 22, 9, 21, 8, 20, 7, 19, 6, 18, 5, 17, 4, 16, 3, 15, 2,
+        14, 1, 13, 0, 12, 10, 11, 9, 10, 8, 9, 7, 8, 6, 7, 5, 6, 4,
+    };
+    static const int rY[36] = {
+        0, 2, 0, 2, 0, 2, 0, 2, 0, 3, 0, 3, 1, 3, 1, 3, 1, 3,
+        1, 3, 1, 3, 1, 3, 1, 3, 1, 3, 1, 3, 1, 3, 1, 3, 1, 3,
+    };
+    static const int rZ[36] = {
+        5, 3, 4, 2, 3, 1, 2, 0, 1, 13, 0, 12, 22, 11, 21, 10, 20, 9,
+        19, 8, 18, 7, 17, 6, 16, 5, 15, 4, 14, 3, 13, 2, 12, 1, 11, 0,
+    };
     std::memset(fr, 0, 4 * 24);
-    for (int k = 0; k < 72; ++k) {
-        int idx = (k & 3) * 18 + (k >> 2);
-        char b = static_cast<char>(bits72[k] & 1);
-        if (idx < 24) {
-            fr[0][23 - idx] = b;
-        } else if (idx < 47) {
-            fr[1][22 - (idx - 24)] = b;
-        } else if (idx < 58) {
-            fr[2][10 - (idx - 47)] = b;
-        } else {
-            fr[3][13 - (idx - 58)] = b;
-        }
+    for (int i = 0; i < 36; ++i) {
+        fr[rW[i]][rX[i]] = static_cast<char>(bits72[2 * i] & 1);
+        fr[rY[i]][rZ[i]] = static_cast<char>(bits72[2 * i + 1] & 1);
     }
 }
 
@@ -192,14 +200,75 @@ bool parseLc(const uint8_t lc[9], LinkControl& out) {
     return true;
 }
 
-/** Hamming(16,11,4) parity check for one embedded-LC BPTC row. */
-bool hamming16114Ok(const uint8_t* d) {
-    uint8_t p0 = d[0] ^ d[1] ^ d[2] ^ d[3] ^ d[5] ^ d[7] ^ d[8];
-    uint8_t p1 = d[1] ^ d[2] ^ d[3] ^ d[4] ^ d[6] ^ d[8] ^ d[9];
-    uint8_t p2 = d[2] ^ d[3] ^ d[4] ^ d[5] ^ d[7] ^ d[9] ^ d[10];
-    uint8_t p3 = d[0] ^ d[1] ^ d[2] ^ d[4] ^ d[6] ^ d[7] ^ d[10];
-    uint8_t p4 = d[0] ^ d[2] ^ d[5] ^ d[6] ^ d[8] ^ d[9] ^ d[10];
-    return p0 == d[11] && p1 == d[12] && p2 == d[13] && p3 == d[14] && p4 == d[15];
+/** Flip one bit of a Hamming row when the syndrome names it. Returns false if uncorrectable. */
+bool fixBySyndrome(uint8_t* d, int n, const int* bitForSyndrome, int syndromes) {
+    if (n == 0) return true;
+    if (n < 0 || n >= syndromes) return false;
+    int bit = bitForSyndrome[n];
+    if (bit < 0) return false;
+    d[bit] ^= 1;
+    return true;
+}
+
+bool fixHamming16114(uint8_t* d) {
+    uint8_t c0 = d[0] ^ d[1] ^ d[2] ^ d[3] ^ d[5] ^ d[7] ^ d[8];
+    uint8_t c1 = d[1] ^ d[2] ^ d[3] ^ d[4] ^ d[6] ^ d[8] ^ d[9];
+    uint8_t c2 = d[2] ^ d[3] ^ d[4] ^ d[5] ^ d[7] ^ d[9] ^ d[10];
+    uint8_t c3 = d[0] ^ d[1] ^ d[2] ^ d[4] ^ d[6] ^ d[7] ^ d[10];
+    uint8_t c4 = d[0] ^ d[2] ^ d[5] ^ d[6] ^ d[8] ^ d[9] ^ d[10];
+    int n = (c0 != d[11]) | ((c1 != d[12]) << 1) | ((c2 != d[13]) << 2) |
+            ((c3 != d[14]) << 3) | ((c4 != d[15]) << 4);
+    // Syndrome -> bit. -1 is not a single-bit error.
+    static const int kBit[32] = {
+        -1, 11, 12, -1, 13, -1, -1, 3, 14, -1, -1, 1, -1, 7, 4, -1,
+        15, -1, -1, 8, -1, 5, 9, -1, -1, 0, 6, -1, 10, -1, -1, 2,
+    };
+    return fixBySyndrome(d, n, kBit, 32);
+}
+
+bool fixHamming1511(uint8_t* d) {
+    uint8_t c0 = d[0] ^ d[1] ^ d[2] ^ d[3] ^ d[5] ^ d[7] ^ d[8];
+    uint8_t c1 = d[1] ^ d[2] ^ d[3] ^ d[4] ^ d[6] ^ d[8] ^ d[9];
+    uint8_t c2 = d[2] ^ d[3] ^ d[4] ^ d[5] ^ d[7] ^ d[9] ^ d[10];
+    uint8_t c3 = d[0] ^ d[1] ^ d[2] ^ d[4] ^ d[6] ^ d[7] ^ d[10];
+    int n = (c0 != d[11]) | ((c1 != d[12]) << 1) | ((c2 != d[13]) << 2) | ((c3 != d[14]) << 3);
+    static const int kBit[16] = {
+        -1, 11, 12, 8, 13, 5, 9, 3, 14, 0, 6, 1, 10, 7, 4, 2,
+    };
+    if (n == 0) return false;
+    return fixBySyndrome(d, n, kBit, 16);
+}
+
+bool fixHamming139(uint8_t* d) {
+    uint8_t c0 = d[0] ^ d[1] ^ d[3] ^ d[5] ^ d[6];
+    uint8_t c1 = d[0] ^ d[1] ^ d[2] ^ d[4] ^ d[6] ^ d[7];
+    uint8_t c2 = d[0] ^ d[1] ^ d[2] ^ d[3] ^ d[5] ^ d[7] ^ d[8];
+    uint8_t c3 = d[0] ^ d[2] ^ d[4] ^ d[5] ^ d[8];
+    int n = (c0 != d[9]) | ((c1 != d[10]) << 1) | ((c2 != d[11]) << 2) | ((c3 != d[12]) << 3);
+    static const int kBit[16] = {
+        -1, 9, 10, 6, 11, 3, 7, 1, 12, -1, 4, -1, 8, 5, 2, 0,
+    };
+    if (n == 0) return false;
+    return fixBySyndrome(d, n, kBit, 16);
+}
+
+/** Row and column Hamming on a deinterleaved BPTC(196,96) block. */
+void correctBptc(uint8_t* deint) {
+    for (int pass = 0; pass < 5; ++pass) {
+        bool fixing = false;
+        for (int c = 0; c < 15; ++c) {
+            uint8_t col[13];
+            for (int r = 0; r < 13; ++r) col[r] = deint[r * 15 + c + 1] & 1;
+            if (fixHamming139(col)) {
+                fixing = true;
+                for (int r = 0; r < 13; ++r) deint[r * 15 + c + 1] = col[r];
+            }
+        }
+        for (int r = 0; r < 9; ++r) {
+            if (fixHamming1511(deint + r * 15 + 1)) fixing = true;
+        }
+        if (!fixing) break;
+    }
 }
 
 /**
@@ -225,39 +294,13 @@ bool decodeEmbeddedLc(const uint8_t raw[128], LinkControl& out) {
         for (int i = 0; i < 9; ++i) sum += lc[i];
         return (sum % 31) == cs;
     };
-    auto columnParityOk = [&](int* badCol, int* badCount) {
-        int bad = 0;
-        for (int col = 0; col < 16; ++col) {
-            uint8_t x = 0;
-            for (int r = 0; r < 8; ++r) x ^= m[r][col];
-            if (x) {
-                bad++;
-                *badCol = col;
-            }
-        }
-        *badCount = bad;
-        return bad == 0;
-    };
 
-    int badCol = -1, badCols = 0;
-    bool colOk = columnParityOk(&badCol, &badCols);
-    int badRow = -1, badRows = 0;
     for (int r = 0; r < 7; ++r) {
-        if (!hamming16114Ok(m[r])) {
-            badRow = r;
-            badRows++;
-        }
+        if (!fixHamming16114(m[r])) return false;
     }
-
     uint8_t lc[9];
-    if (extract(lc) && (colOk || badRows == 0)) {
-        return parseLc(lc, out);
-    }
-    if (badRows == 1 && badCols == 1) {
-        m[badRow][badCol] ^= 1;
-        if (extract(lc)) return parseLc(lc, out);
-    }
-    return false;
+    if (!extract(lc)) return false;
+    return parseLc(lc, out);
 }
 
 /** BPTC(196,96) data bits of a full-LC data burst -> LC bytes, verified by RS(12,9). */
@@ -267,6 +310,7 @@ bool decodeFullLcBurst(const uint8_t bits[264], uint8_t crcMask, LinkControl& ou
     std::memcpy(raw + 98, bits + 166, 98);
     uint8_t deint[196];
     for (int i = 0; i < 196; ++i) deint[i] = raw[(i * 181) % 196];
+    correctBptc(deint);
 
     uint8_t info[96];
     int p = 0;
@@ -455,6 +499,7 @@ struct CallRow {
     int radioId = 0;
     int encrypted = 0;
     int sync = 0;
+    int voiceErrs = 0;
     std::vector<float> pcm;
 };
 
@@ -481,12 +526,15 @@ struct SlotState {
     mbe_parms cur{}, prev{}, prevEnh{};
     float lastSample = 0.0f;
     std::vector<float> pcm;
+    int voiceErrs = 0;
 
     Crypto crypto() const {
-        if (lcKnown && lcPrivacy) return Crypto::Encrypted;
-        if (piSet + piClear > 0) return (piSet > 0 && piSet >= piClear) ? Crypto::Encrypted : Crypto::Clear;
-        if (lcKnown) return Crypto::Clear;
-        if (rawPiSet + rawPiClear >= 2) return rawPiSet > rawPiClear ? Crypto::Encrypted : Crypto::Clear;
+        // A decoded link-control privacy bit wins. A single flipped EMB PI bit
+        // must not silence a clear call (Elizabethton PD/Fire are clear).
+        if (lcKnown) return lcPrivacy ? Crypto::Encrypted : Crypto::Clear;
+        if (piSet + piClear >= 2 && piSet != piClear) {
+            return piSet > piClear ? Crypto::Encrypted : Crypto::Clear;
+        }
         return Crypto::Unknown;
     }
 };
@@ -520,6 +568,8 @@ public:
             row.radioId = st.radioId;
             row.encrypted = st.crypto() == Crypto::Encrypted ? 1 : 0;
             row.sync = sync;
+            row.voiceErrs = st.voiceErrs;
+            st.voiceErrs = 0;
             bool release = st.talkgroup != 0 || !st.callActive || st.pcm.size() >= kMaxHeldPcm;
             if (release && !st.pcm.empty()) {
                 row.pcm.swap(st.pcm);
@@ -719,6 +769,7 @@ private:
         st.embBits = 0;
         st.heldFrames.clear();
         st.lastSample = 0.0f;
+        st.voiceErrs = 0;
         mbe_initMbeParms(&st.cur, &st.prev, &st.prevEnh);
     }
 
@@ -736,20 +787,17 @@ private:
     }
 
     void handleData(SlotState& st, const uint8_t bits[264], int64_t ref) {
-        uint8_t slotType[20];
-        std::memcpy(slotType, bits + 98, 10);
-        std::memcpy(slotType + 10, bits + 156, 10);
-        int dataType = bitsToInt(slotType + 4, 4);
         LinkControl lc;
-        if (dataType == 1) {
-            if (!decodeFullLcBurst(bits, 0x96, lc)) return;
+        // The Reed-Solomon mask identifies the burst. A raw data-type nibble
+        // is unprotected and was dropping voice headers on the first bit error.
+        if (decodeFullLcBurst(bits, 0x96, lc)) {
             bool sameCall = st.callActive && st.lcKnown && st.talkgroup == lc.talkgroup &&
                             st.radioId == lc.source && ref - st.lastVoiceRef < kCallTimeout;
             if (!sameCall) startCall(st);
             applyLc(st, lc);
             st.lastVoiceRef = ref;
-        } else if (dataType == 2) {
-            if (!decodeFullLcBurst(bits, 0x99, lc)) return;
+            flushHeld(st);
+        } else if (decodeFullLcBurst(bits, 0x99, lc)) {
             if (st.callActive) {
                 applyLc(st, lc);
                 flushHeld(st);
@@ -841,6 +889,7 @@ private:
         deinterleaveAmbe(bits72, fr);
         mbe_processAmbe3600x2450Framef(out8k, &errs, &errs2, errStr, fr, ambeD,
                                        &st.cur, &st.prev, &st.prevEnh, 3);
+        st.voiceErrs += errs2;
         st.pcm.reserve(st.pcm.size() + 320);
         float last = st.lastSample;
         for (int i = 0; i < 160; ++i) {
@@ -901,6 +950,7 @@ jobjectArray runDecoder(JNIEnv* env, DmrDecoder* dec, jfloatArray iq, double fs,
         meta.push_back(r.encrypted);
         meta.push_back(r.sync);
         meta.push_back(static_cast<jint>(r.pcm.size()));
+        meta.push_back(r.voiceErrs);
     }
     jintArray metaArr = env->NewIntArray(static_cast<jsize>(meta.size()));
     env->SetIntArrayRegion(metaArr, 0, static_cast<jsize>(meta.size()), meta.data());

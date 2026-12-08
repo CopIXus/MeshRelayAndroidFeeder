@@ -27,7 +27,9 @@ import us.copix.meshrelay.feeder.config.ReceiverStatus
 import us.copix.meshrelay.feeder.config.SessionStatus
 import us.copix.meshrelay.feeder.config.StatusSnapshot
 import us.copix.meshrelay.feeder.config.SystemStatus
+import us.copix.meshrelay.feeder.config.receiveMhz
 import us.copix.meshrelay.feeder.digital.DmrDecoder
+import us.copix.meshrelay.feeder.digital.routeMatches
 import us.copix.meshrelay.feeder.mrs1.Mrs1Client
 import us.copix.meshrelay.feeder.mrs1.SessionConfig
 import us.copix.meshrelay.feeder.plan.Assignment
@@ -47,7 +49,8 @@ class FeederEngine(private val context: Context) {
     private val store = ConfigStore.get(context)
     private val usb = UsbInventory(context)
     private val tak = TakClient()
-    private val dmr = DmrDecoder()
+    /** One decoder per repeater offset. Police and fire share one. */
+    private val dmrByOffset = ConcurrentHashMap<Long, DmrDecoder>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val paused = AtomicBoolean(false)
 
@@ -156,8 +159,9 @@ class FeederEngine(private val context: Context) {
             val assigned = assignment.channels.find { it.channelId == ch.id }
             val rxAssign = assignment.receivers.find { it.receiverId == assigned?.receiverId }
             val halfMhz = (tuners[assigned?.receiverId]?.sampleRateHz() ?: 0.0) / 1e6 * 0.40
+            val rfMhz = ch.receiveMhz(cfg)
             val outOfBand = rxAssign != null && halfMhz > 0.2 &&
-                kotlin.math.abs(ch.frequencyMhz - rxAssign.centerMhz) > halfMhz
+                kotlin.math.abs(rfMhz - rxAssign.centerMhz) > halfMhz
             val status = when {
                 !ch.enabled -> "disabled" to ""
                 assigned != null && assigned.receiverId.isBlank() -> assigned.status to "warn"
@@ -320,10 +324,11 @@ class FeederEngine(private val context: Context) {
         } catch (e: Exception) {
             Log.e(TAG, "session rebuild failed", e)
         }
+        dmrByOffset.clear()
         digitalStatus = DigitalStatus(
             enabled = cfg.digital.enabled,
             receiving = false,
-            detail = if (cfg.digital.enabled) "DMR mbelib · waiting" else "off",
+            detail = if (cfg.digital.enabled) "DMR · waiting" else "off",
         )
         nfmByReceiver.values.forEach { it.second.close() }
         nfmByReceiver.clear()
@@ -405,9 +410,12 @@ class FeederEngine(private val context: Context) {
             return "This frequency is outside the stick's bandwidth. Split the list across two SDRs or use a wider Airspy rate."
         }
         if (ch.digital) {
-            val heard = channelRuntime[ch.id]?.lastHeardAt ?: 0L
-            if (heard > 0L && System.currentTimeMillis() - heard < 3000L) return ""
-            return "Listening for DMR. Clear voice uses mbelib; encrypted bursts stay silent."
+            val session = sessions.entries.firstOrNull { it.key.contains("|${ch.id}|") }?.value
+            if (session != null && !session.online()) {
+                val why = session.lastError().ifBlank { "not connected" }
+                return "Audio is not reaching MeshRelay ($why)."
+            }
+            return ""
         }
         val session = sessions.entries.firstOrNull { it.key.contains("|${ch.id}|") }?.value
         if (session != null && !session.online()) {
@@ -566,8 +574,18 @@ class FeederEngine(private val context: Context) {
                         }
                     }
                     if (digitalChans.isNotEmpty()) {
-                        val freq = digitalChans.map { it.frequencyMhz }.average()
-                        handleDigital(iq, tuner.sampleRateHz(), (freq - r.centerMhz) * 1e6, cfg, now)
+                        val groups = digitalChans.groupBy { Math.round(it.receiveMhz(cfg) * 1_000_000.0) }
+                        for ((hz, group) in groups) {
+                            if (hz <= 0L) continue
+                            handleDigital(
+                                iq,
+                                tuner.sampleRateHz(),
+                                hz - r.centerMhz * 1e6,
+                                cfg,
+                                now,
+                                group.map { it.id }.toSet(),
+                            )
+                        }
                     }
                 } finally {
                     tuner.recycle(iq)
@@ -640,48 +658,57 @@ class FeederEngine(private val context: Context) {
         offsetHz: Double,
         cfg: FeederConfig,
         now: Long,
+        channelIds: Set<String>,
     ) {
         val routes = cfg.digital.routes.map { it.talkgroup to it.channelId }
-        val result = dmr.scanAtOffset(iq, sampleRate, offsetHz, routes)
-        digitalStatus = digitalStatus.copy(
-            enabled = true,
-            receiving = result.sync,
-            detail = result.detail,
-            channelEnergy = result.channelEnergy,
-        )
+        val key = Math.round(offsetHz).toLong()
+        val decoder = dmrByOffset.getOrPut(key) { DmrDecoder() }
+        val result = decoder.scanAtOffset(iq, sampleRate, offsetHz, routes)
+        if (result.sync || result.calls.isNotEmpty() || !digitalStatus.receiving) {
+            digitalStatus = digitalStatus.copy(
+                enabled = true,
+                receiving = result.sync,
+                detail = result.detail,
+                channelEnergy = result.channelEnergy,
+            )
+        }
         val activeDigitalIds = mutableSetOf<String>()
         for (call in result.calls) {
-            val route = cfg.digital.routes.find { it.talkgroup == call.talkgroup } ?: continue
+            val route = cfg.digital.routes.find { routeMatches(it.talkgroup, call.talkgroup.toIntOrNull() ?: -1) }
+                ?: continue
+            if (route.channelId !in channelIds && channelIds.isNotEmpty()) continue
             val rt = channelRuntime[route.channelId] ?: continue
             activeDigitalIds += route.channelId
             digitalStatus = digitalStatus.copy(
                 lastTalkgroup = call.talkgroup,
                 lastChannelId = route.channelId,
+                receiving = true,
+                detail = result.detail,
             )
+            val starting = rt.lastHeardAt == 0L || now - rt.lastHeardAt > 1000L
             rt.toneOpen = true
             rt.lastHeardAt = now
             if (call.encrypted || call.pcm.isEmpty()) {
                 rt.quality = "encrypted"
                 continue
             }
+            if (starting) rt.calls++
             rt.lastUnitId = call.radioId
-            rt.calls++
             rt.airtimeMs += (call.pcm.size * 1000L / cfg.opusHz)
-            rt.quality = "Clear"
+            rt.quality = if (call.voiceErrs > call.pcm.size / 320 * 3) "Noisy" else "Clear"
             val opus = rt.encoder.encode(call.pcm)
             sendToChannel(route.channelId, opus)
             rt.lastSentAt = now
             rt.lastAudioAt = now
         }
         // Only the routed talkgroup channel opens; bare sync does not light siblings.
-        for (ch in cfg.channels.filter { it.enabled && it.digital }) {
+        for (ch in cfg.channels.filter { it.enabled && it.digital && it.id in channelIds }) {
             val rt = channelRuntime[ch.id] ?: continue
             if (ch.id in activeDigitalIds) continue
             if (rt.lastHeardAt == 0L || now - rt.lastHeardAt > 800L) {
                 rt.toneOpen = false
                 if (rt.quality == "DMR sync" || rt.quality == "encrypted") rt.quality = "—"
             } else if (result.sync && activeDigitalIds.isEmpty()) {
-                // Sync heard but TG not decoded yet — mark presence without opening both feeds.
                 rt.quality = "DMR sync"
             }
         }

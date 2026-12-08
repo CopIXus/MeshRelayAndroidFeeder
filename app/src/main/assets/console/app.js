@@ -65,6 +65,11 @@ function tile(cls, title, value, sub) {
   return `<div class="tile ${cls||''}"><span>${esc(title)}</span><b>${esc(value)}</b><span>${esc(sub||'')}</span></div>`;
 }
 
+function consoleTile(url) {
+  const href = esc(url);
+  return `<div class="tile wide"><span>Console</span><b><a href="${href}">${href}</a></b><span>full address</span></div>`;
+}
+
 function sdrTile(usb) {
   const all = usb || [];
   const sdrs = all.filter((u) => u.supported !== false);
@@ -174,8 +179,8 @@ function renderLive(st) {
     $('sysMet').innerHTML =
       tile('', 'Wi-Fi', sys.wifi_ip || '—', 'LAN console') +
       tile(sys.tailscale_ip ? 'ok' : '', 'Tailscale', sys.tailscale_ip || '—', 'install from Play Store') +
-      tile('', 'Console', sys.console_url || 'http://127.0.0.1:8820/', '') +
-      tile('ok', 'Mode', 'Receive only', 'TX disarmed');
+      tile('ok', 'Mode', 'Receive only', 'TX disarmed') +
+      consoleTile(sys.console_url || 'http://127.0.0.1:8820/');
   }
 }
 

@@ -16,52 +16,38 @@ class DmrDecoder {
         }
         return try {
             val pack = nativeProcess(iq, sampleRate, offsetHz) ?: return idle("DMR idle")
-            if (pack.size < 2) return idle("DMR idle")
-            val meta = pack[0] as? IntArray ?: return idle("DMR idle")
-            @Suppress("UNCHECKED_CAST")
-            val pcm = pack[1] as? FloatArray ?: FloatArray(0)
-            val talkgroup = meta.getOrElse(0) { 0 }
-            val timeslot = meta.getOrElse(1) { 1 }
-            val radioId = meta.getOrElse(2) { 0 }
-            val encrypted = meta.getOrElse(3) { 0 } != 0
-            val sync = meta.getOrElse(4) { 0 } != 0
-            if (!sync && talkgroup == 0 && pcm.isEmpty()) {
-                return idle("DMR idle. The bar lights when a radio transmits.")
+            val rows = unpackDmrNative(pack)
+            if (rows.isEmpty()) return idle("DMR idle")
+            val sync = rows.any { it.sync }
+            val voiced = rows.filter { it.talkgroup > 0 && (it.pcm.isNotEmpty() || it.encrypted) }
+            if (!sync && voiced.isEmpty()) {
+                return idle("DMR idle")
             }
-            val tgStr = talkgroup.toString()
-            val routed = routes.any { it.first == tgStr || it.first == talkgroup.toString() }
-            val calls = when {
-                encrypted -> listOf(
-                    DmrCall(
-                        talkgroup = tgStr,
-                        timeslot = timeslot,
-                        radioId = radioId.toString(),
-                        encrypted = true,
-                        pcm = FloatArray(0),
-                    )
+            val calls = voiced.map { row ->
+                DmrCall(
+                    talkgroup = row.talkgroup.toString(),
+                    timeslot = row.timeslot,
+                    radioId = row.radioId.toString(),
+                    encrypted = row.encrypted,
+                    pcm = if (row.encrypted) FloatArray(0) else row.pcm,
+                    voiceErrs = row.voiceErrs,
                 )
-                pcm.isNotEmpty() && talkgroup > 0 -> listOf(
-                    DmrCall(
-                        talkgroup = tgStr,
-                        timeslot = timeslot,
-                        radioId = radioId.toString(),
-                        encrypted = false,
-                        pcm = pcm,
-                    )
-                )
-                else -> emptyList()
             }
+            val primary = voiced.maxByOrNull { if (it.encrypted) 0 else it.pcm.size }
+            val unrouted = primary != null && routes.none { routeMatches(it.first, primary.talkgroup) }
+            val errs = voiced.sumOf { it.voiceErrs }
             val detail = when {
-                encrypted -> "DMR TG$tgStr encrypted · voice held"
-                pcm.isNotEmpty() -> "DMR TG$tgStr clear · mbelib voice"
-                sync -> "DMR sync · assembling voice"
-                else -> "DMR idle"
+                primary == null && sync -> "DMR sync · assembling voice"
+                primary == null -> "DMR idle"
+                primary.encrypted -> "DMR TG${primary.talkgroup} encrypted · voice held"
+                errs > (primary.pcm.size / 320) * 3 -> "DMR TG${primary.talkgroup} noisy"
+                else -> "DMR TG${primary.talkgroup} clear"
             }
             DmrScanResult(
                 calls = calls,
-                channelEnergy = if (sync || pcm.isNotEmpty()) 1.0 else 0.0,
-                detail = detail + if (!routed && talkgroup > 0) " (unrouted TG)" else "",
-                sync = sync || pcm.isNotEmpty() || encrypted,
+                channelEnergy = if (sync || calls.isNotEmpty()) 1.0 else 0.0,
+                detail = detail + if (unrouted) " (unrouted TG)" else "",
+                sync = sync || calls.isNotEmpty(),
             )
         } catch (_: UnsatisfiedLinkError) {
             // Host tests: sync-only Kotlin fallback
@@ -101,7 +87,54 @@ data class DmrCall(
     val radioId: String,
     val encrypted: Boolean,
     val pcm: FloatArray = FloatArray(0),
+    val voiceErrs: Int = 0,
 )
+
+/** One timeslot row from the native decoder. Meta stride is 7 ints per row. */
+internal data class DmrNativeRow(
+    val talkgroup: Int,
+    val timeslot: Int,
+    val radioId: Int,
+    val encrypted: Boolean,
+    val sync: Boolean,
+    val pcm: FloatArray,
+    val voiceErrs: Int,
+)
+
+internal fun unpackDmrNative(pack: Array<Any>): List<DmrNativeRow> {
+    val meta = pack.getOrNull(0) as? IntArray ?: return emptyList()
+    val stride = when {
+        meta.size >= 7 && meta.size % 7 == 0 -> 7
+        meta.size >= 6 && meta.size % 6 == 0 -> 6
+        else -> return emptyList()
+    }
+    val rows = meta.size / stride
+    return (0 until rows).map { r ->
+        val base = r * stride
+        DmrNativeRow(
+            talkgroup = meta[base],
+            timeslot = meta[base + 1],
+            radioId = meta[base + 2],
+            encrypted = meta[base + 3] != 0,
+            sync = meta[base + 4] != 0,
+            pcm = pack.getOrNull(1 + r) as? FloatArray ?: FloatArray(0),
+            voiceErrs = if (stride >= 7) meta[base + 6] else 0,
+        )
+    }
+}
+
+/** "TG1", "tg 4", and "1" all match talkgroup 1. Same rule as the Linux feeder. */
+internal fun talkgroupKey(raw: String): String {
+    var s = raw.trim().uppercase()
+    if (s.startsWith("TALKGROUP")) s = s.removePrefix("TALKGROUP")
+    if (s.startsWith("TG")) s = s.removePrefix("TG")
+    return s.trim()
+}
+
+internal fun routeMatches(routeTalkgroup: String, decodedTalkgroup: Int): Boolean {
+    if (decodedTalkgroup <= 0) return false
+    return talkgroupKey(routeTalkgroup) == decodedTalkgroup.toString()
+}
 
 data class DmrScanResult(
     val calls: List<DmrCall> = emptyList(),

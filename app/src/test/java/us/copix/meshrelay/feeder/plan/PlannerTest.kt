@@ -5,7 +5,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import us.copix.meshrelay.feeder.config.Channel
 import us.copix.meshrelay.feeder.config.FeederConfig
+import us.copix.meshrelay.feeder.config.RadioSystem
 import us.copix.meshrelay.feeder.config.UsbDeviceInfo
+import us.copix.meshrelay.feeder.config.receiveMhz
 
 class PlannerTest {
     @Test
@@ -40,6 +42,25 @@ class PlannerTest {
         val usb = listOf(UsbDeviceInfo(id = "0", name = "RTL", serial = "s0", profile = "rtlsdr"))
         val a = Planner.plan(cfg, usb)
         assertTrue(a.moreReceiversNeeded >= 1 || a.channels.any { it.receiverId.isBlank() })
+    }
+
+    @Test
+    fun digitalChannelsUseTheSystemRepeater() {
+        val cfg = FeederConfig(
+            channels = listOf(
+                Channel(id = "city_police", name = "City Police", frequencyMhz = 154.5, digital = true, systemId = "elizabethton", enabled = true),
+                Channel(id = "city_fire", name = "City Fire", frequencyMhz = 154.5, digital = true, systemId = "elizabethton", enabled = true),
+            ),
+            systems = listOf(
+                RadioSystem(id = "elizabethton", name = "Paty Hill", protocol = "dmr", frequenciesMhz = listOf(155.415)),
+            ),
+        )
+        assertEquals(155.415, cfg.channels[0].receiveMhz(cfg), 0.0001)
+        val usb = listOf(UsbDeviceInfo(id = "0", name = "RTL", serial = "s0", profile = "rtlsdr"))
+        val a = Planner.plan(cfg, usb)
+        val rx = a.receivers.first { it.status == "In use" }
+        assertTrue(kotlin.math.abs(rx.centerMhz - 155.415) < 1.0)
+        assertEquals(listOf("city_police", "city_fire"), rx.channelIds)
     }
 
     @Test

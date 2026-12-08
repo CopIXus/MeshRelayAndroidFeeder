@@ -22,6 +22,18 @@ data class FeederConfig(
     @SerialName("config_applied_at") val configAppliedAt: Long = 0L,
 )
 
+/**
+ * Conventional DMR listens on the system repeater, not on a talkgroup row.
+ * Elizabethton police (TG 1) and fire (TG 4) share Paty Hill; that frequency
+ * is the first entry on the system. Analog channels keep their own frequency.
+ */
+fun Channel.receiveMhz(config: FeederConfig): Double {
+    if (!digital) return frequencyMhz
+    val sys = config.systems.find { systemId.isNotBlank() && it.id == systemId }
+    val listed = sys?.frequenciesMhz?.firstOrNull { it > 0.0 } ?: 0.0
+    return if (listed > 0.0) listed else frequencyMhz
+}
+
 @Serializable
 data class Channel(
     val id: String = "",
