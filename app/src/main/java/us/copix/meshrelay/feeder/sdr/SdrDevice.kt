@@ -83,8 +83,9 @@ object SdrFactory {
         return when {
             usbDevice != null && connection != null && AirspyTuner.isAirspy(usbDevice) ->
                 AirspyTuner(id, profile, serial, label, usbDevice, connection)
-            usbDevice != null && connection != null ->
-                UsbRtlOrAirspyTuner(id, profile, serial, label, usbDevice, connection)
+            usbDevice != null && connection != null &&
+                (RtlSdrTuner.isRtl(usbDevice) || profile.name == "rtlsdr") ->
+                RtlSdrTuner(id, profile, serial, label, usbDevice, connection)
             else -> BlockedTuner(
                 id, profile, serial, label,
                 "No USB stick is open. Plug in an Airspy or RTL-SDR and allow USB access.",

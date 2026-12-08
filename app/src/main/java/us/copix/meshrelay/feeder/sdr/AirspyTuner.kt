@@ -36,6 +36,7 @@ class AirspyTuner(
     private var configured = false
     private var endpoint: UsbEndpoint? = null
     private var rateHz: Int = (profile.sampleRateMhz * 1_000_000).toInt()
+    private var rateList: String = ""
     @Volatile private var status = "airspy-pending"
     @Volatile private var liveMsps = 0.0
     private var reader: Reader? = null
@@ -125,7 +126,8 @@ class AirspyTuner(
             val started = vendorOut(CMD_RECEIVER_MODE, RECEIVER_RX, 0, null)
             streaming = started == 0
             status = if (streaming) {
-                "airspy ${"%.3f".format(rateHz / 1e6)} Msps"
+                "airspy ${"%.3f".format(rateHz / 1e6)} Msps" +
+                    if (rateList.isBlank()) "" else " list $rateList"
             } else {
                 stopReader()
                 "airspy-rx-start-failed ($started)"
@@ -213,7 +215,12 @@ class AirspyTuner(
                     }
                     val now = System.nanoTime()
                     if (now - windowStart >= 1_000_000_000L) {
-                        liveMsps = windowBytes / 4.0 / ((now - windowStart) / 1e9) / 1e6
+                        val live = windowBytes / 4.0 / ((now - windowStart) / 1e9) / 1e6
+                        liveMsps = live
+                        // The 6 Msps request can be ignored. Follow the bytes that actually arrive
+                        // so the demodulator stays matched to the radio.
+                        if (rateHz <= 6_000_000 && live > 7.5) rateHz = 10_000_000
+                        else if (rateHz >= 10_000_000 && live in 4.8..6.8) rateHz = 6_000_000
                         windowStart = now
                         windowBytes = 0
                     }
@@ -290,9 +297,23 @@ class AirspyTuner(
         val want = (profile.sampleRateMhz * 1_000_000).toInt()
         val chosen = usable.filter { it >= want }.minOrNull() ?: usable.maxOrNull() ?: rates.first()
         val index = rates.indexOf(chosen).coerceAtLeast(0)
-        rateHz = rates[index]
+        rateHz = rates.getOrElse(index) { chosen }
+        rateList = usable.joinToString("/") {
+            val mhz = it / 1_000_000.0
+            if (mhz % 1.0 == 0.0) mhz.toInt().toString() else "%.1f".format(mhz)
+        }
         val pack = vendorIn(CMD_SET_PACKING, 0, 0, ByteArray(1))
-        val rateRc = vendorIn(CMD_SET_SAMPLERATE, 0, index, ByteArray(1))
+        var rateRc = vendorIn(CMD_SET_SAMPLERATE, 0, index, ByteArray(1))
+        // A Mini at 10 Msps is 40 MB/s. Sharing the phone's USB bus with an RTL-SDR
+        // drops samples and the CTCSS detector never opens. 6 Msps still covers this plan.
+        if (device.productId == 0x60a1 && rateHz > 6_000_000) {
+            val encoded = 6_000_000 / 1000 * 2
+            val alt = vendorIn(CMD_SET_SAMPLERATE, 0, encoded, ByteArray(1))
+            if (alt >= 1) {
+                rateHz = 6_000_000
+                rateRc = alt
+            }
+        }
         // Mid linearity-ish gains (0–14 / 0–15).
         vendorIn(CMD_SET_LNA_GAIN, 0, 10, ByteArray(1))
         vendorIn(CMD_SET_MIXER_GAIN, 0, 10, ByteArray(1))

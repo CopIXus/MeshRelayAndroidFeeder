@@ -11,6 +11,70 @@ function setDirty(on) {
   if (bar) bar.classList.toggle('hide', !on);
 }
 
+function fieldValue(el) {
+  if (!el) return '';
+  if (el.type === 'checkbox') return el.checked ? '1' : '0';
+  return el.value;
+}
+
+function isToggleField(el) {
+  return el && (el.tagName === 'SELECT' || (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')));
+}
+
+function markFieldBaseline(root) {
+  (root || document).querySelectorAll('#viewSetup input, #viewSetup select, #viewSetup textarea').forEach((el) => {
+    if (el.type === 'file' || el.type === 'button') return;
+    el.dataset.saved = fieldValue(el);
+    el.classList.remove('field-dirty');
+  });
+}
+
+function paintField(el) {
+  if (!el || el.dataset.saved == null) return;
+  const changed = fieldValue(el) !== el.dataset.saved;
+  el.classList.toggle('field-dirty', changed);
+  if (changed) el.classList.remove('field-saved');
+}
+
+function flashSaved(el) {
+  if (!el) return;
+  el.classList.remove('field-dirty');
+  el.classList.add('field-saved');
+  setTimeout(() => el.classList.remove('field-saved'), 900);
+}
+
+function showSaveState(msg, ok) {
+  const el = $('saveState');
+  if (!el) return;
+  el.textContent = msg || '';
+  el.style.color = ok ? 'var(--ok)' : (msg ? 'var(--bad)' : '');
+}
+
+let saveChain = Promise.resolve();
+
+function queueSave(flashEl) {
+  saveChain = saveChain.then(() => saveSetup(flashEl)).catch((e) => {
+    showSaveState(e && e.message ? e.message : 'Save failed', false);
+  });
+  return saveChain;
+}
+
+async function saveSetup(flashEl) {
+  const body = collectConfig();
+  const source = location.hostname === '127.0.0.1' || location.hostname === 'localhost' ? 'phone' : 'web';
+  await api('/api/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Config-Source': source },
+    body: JSON.stringify(body),
+  });
+  cfg = body;
+  markFieldBaseline();
+  flashSaved(flashEl);
+  if ($('htitle')) $('htitle').textContent = body.ui_title || 'Mesh Relay Feeder';
+  setDirty(false);
+  showSaveState('Saved', true);
+}
+
 function askConfirm(title, body, action) {
   confirmAction = action;
   $('confirmTitle').textContent = title;
@@ -93,12 +157,77 @@ function paintSpark(canvas, traf) {
   if (!ctx) return;
   ctx.fillStyle = '#0a0e14';
   ctx.fillRect(0, 0, w, h);
-  const n = (traf && traf.length) || 1;
-  for (let i = 0; i < n; i++) {
-    const v = (traf && traf[i]) || 0;
+  const n = (traf && traf.length) || 0;
+  if (!n) return;
+  // One column is a few seconds, so a transmission is a solid mark instead of a one-pixel line.
+  const cols = Math.max(1, Math.min(n, Math.floor(w / 4)));
+  for (let col = 0; col < cols; col++) {
+    const a = Math.floor(col * n / cols);
+    const b = Math.max(a + 1, Math.floor((col + 1) * n / cols));
+    let v = 0;
+    for (let i = a; i < b && i < n; i++) v = Math.max(v, traf[i] || 0);
     ctx.fillStyle = WF_COLORS[Math.min(2, v)] || WF_COLORS[0];
-    const x = (i / n) * w;
-    ctx.fillRect(x, 0, (w / n) + 0.5, h);
+    const x = Math.floor(col * w / cols);
+    const x2 = Math.floor((col + 1) * w / cols);
+    ctx.fillRect(x, 0, Math.max(1, x2 - x), h);
+  }
+}
+
+function channelHint(c) {
+  const mhz = c.frequency_mhz ? Number(c.frequency_mhz).toFixed(4) + ' MHz' : '—';
+  return mhz + ' · calls ' + (c.calls || 0) + ' · unit ' + (c.last_unit_id || '—') + ' · ' + (c.quality || '—');
+}
+
+function renderChannels(chans) {
+  const cards = $('chCards');
+  const table = $('chTable');
+  const sig = chans.map((c) => c.id).join('\n');
+  if (cards.dataset.sig !== sig) {
+    cards.dataset.sig = sig;
+    cards.innerHTML = chans.length ? chans.map((c) =>
+      `<div class="chcard" data-id="${esc(c.id)}"><div class="top"><b></b><span class="bd"></span></div>` +
+      `<div class="hint"></div><div class="ch-fault hide"></div>` +
+      `<canvas class="ch-wf" data-ch="${esc(c.id)}" width="320" height="28" aria-hidden="true"></canvas></div>`
+    ).join('') : '<p class="hint">No channels configured.</p>';
+    table.innerHTML = '<table><thead><tr><th>Name</th><th>MHz</th><th>Status</th><th>Calls</th><th>Unit</th><th>Quality</th><th>Receiver</th><th>Traffic</th></tr></thead><tbody>' +
+      chans.map((c) =>
+        `<tr data-id="${esc(c.id)}"><td class="nm"></td><td class="mhz"></td><td><span class="bd"></span></td>` +
+        `<td class="calls"></td><td class="unit"></td><td class="qual"></td><td class="rx"></td>` +
+        `<td><div class="ch-fault hide"></div><canvas class="ch-wf" data-ch="${esc(c.id)}" width="220" height="18" aria-hidden="true"></canvas></td></tr>`
+      ).join('') + '</tbody></table>';
+  }
+  chans.forEach((c) => {
+    const card = cards.querySelector('.chcard[data-id="' + c.id + '"]');
+    if (card) {
+      card.querySelector('b').textContent = c.name || '';
+      const bd = card.querySelector('.bd');
+      bd.className = 'bd ' + (c.statusClass || '');
+      bd.textContent = c.status || '';
+      card.querySelector('.hint').textContent = channelHint(c);
+      const fault = card.querySelector('.ch-fault');
+      fault.textContent = c.fault || '';
+      fault.classList.toggle('hide', !c.fault);
+    }
+    const row = table.querySelector('tr[data-id="' + c.id + '"]');
+    if (!row) return;
+    row.querySelector('.nm').textContent = c.name || '';
+    row.querySelector('.mhz').textContent = c.frequency_mhz ? Number(c.frequency_mhz).toFixed(4) : '—';
+    const bd = row.querySelector('.bd');
+    bd.className = 'bd ' + (c.statusClass || '');
+    bd.textContent = c.status || '';
+    row.querySelector('.calls').textContent = String(c.calls || 0);
+    row.querySelector('.unit').textContent = c.last_unit_id || '—';
+    row.querySelector('.qual').textContent = c.quality || '—';
+    row.querySelector('.rx').textContent = c.receiver_id || '—';
+    const fault = row.querySelector('.ch-fault');
+    fault.textContent = c.fault || '';
+    fault.classList.toggle('hide', !c.fault);
+  });
+  const paint = () => paintChannelSparks(chans);
+  if (cards.dataset.painted === sig) paint();
+  else {
+    cards.dataset.painted = sig;
+    requestAnimationFrame(paint);
   }
 }
 
@@ -151,23 +280,7 @@ function renderLive(st) {
   ).join('') : '<span class="hint">No receivers yet. Plug in SDRs or add channels in Setup.</span>';
 
   const chans = (st.channels || []).slice().sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
-  $('chCards').innerHTML = chans.map((c) =>
-    `<div class="chcard"><div class="top"><b>${esc(c.name)}</b><span class="bd ${c.statusClass || ''}">${esc(c.status)}</span></div>` +
-    `<div class="hint">${c.frequency_mhz ? c.frequency_mhz.toFixed(4) + ' MHz' : '—'} · calls ${c.calls || 0} · unit ${esc(c.last_unit_id || '—')} · ${esc(c.quality || '—')}</div>` +
-    (c.fault ? `<div class="ch-fault" title="${esc(c.fault)}"><span>${esc(c.fault)} · ${esc(c.fault)}</span></div>` : '') +
-    `<canvas class="ch-wf" data-ch="${esc(c.id)}" width="320" height="28" aria-hidden="true"></canvas></div>`
-  ).join('') || '<p class="hint">No channels configured.</p>';
-
-  const head = '<table><thead><tr><th>Name</th><th>MHz</th><th>Status</th><th>Calls</th><th>Unit</th><th>Quality</th><th>Receiver</th><th>Traffic</th></tr></thead><tbody>';
-  const body = chans.map((c) =>
-    `<tr><td>${esc(c.name)}</td><td>${c.frequency_mhz ? c.frequency_mhz.toFixed(4) : '—'}</td>` +
-    `<td><span class="bd ${c.statusClass || ''}">${esc(c.status)}</span></td><td>${c.calls || 0}</td>` +
-    `<td>${esc(c.last_unit_id || '—')}</td><td>${esc(c.quality || '—')}</td><td>${esc(c.receiver_id || '—')}</td>` +
-    `<td>${c.fault ? `<div class="ch-fault" title="${esc(c.fault)}"><span>${esc(c.fault)} · ${esc(c.fault)}</span></div>` : ''}` +
-    `<canvas class="ch-wf" data-ch="${esc(c.id)}" width="220" height="18" aria-hidden="true"></canvas></td></tr>`
-  ).join('');
-  $('chTable').innerHTML = head + body + '</tbody></table>';
-  paintChannelSparks(chans);
+  renderChannels(chans);
 
   if ($('cfgSource')) {
     const when = sys.config_applied_at ? new Date(sys.config_applied_at).toLocaleString() : 'never';
@@ -271,26 +384,30 @@ function renderSetup() {
   $('hang').value = cfg.hang_ms || 800;
   $('ui_title').value = cfg.ui_title || '';
   suppressDirty = false;
+  markFieldBaseline();
 }
 
 function collectConfig() {
   const channels = [...document.querySelectorAll('#chEditors .chn')].map((card) => {
     const g = (n) => card.querySelector(`[data-f="${n}"]`);
+    const read = (n) => { const el = g(n); return el ? el.value : ''; };
     const idEl = g('id');
     let id = (idEl && idEl.value.trim()) || '';
-    const name = (g('name') && g('name').value.trim()) || 'Channel';
+    const name = read('name').trim() || 'Channel';
     if (!id) id = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || ('ch_' + Date.now());
+    const prev = (cfg.channels || []).find((c) => c.id === id) || {};
     return {
+      ...prev,
       id, name,
-      frequency_mhz: Number(g('frequency_mhz').value || 0),
-      tone_type: g('tone_type').value,
-      tone_hz: Number(g('tone_hz').value || 0),
-      dcs_code: g('dcs_code').value,
-      talkgroup: g('talkgroup').value,
-      system_id: g('system_id').value,
-      priority: Number(g('priority').value || 50),
-      enabled: g('enabled').checked,
-      digital: g('digital').checked,
+      frequency_mhz: Number(read('frequency_mhz') || 0),
+      tone_type: read('tone_type') || 'none',
+      tone_hz: Number(read('tone_hz') || 0),
+      dcs_code: read('dcs_code'),
+      talkgroup: read('talkgroup'),
+      system_id: read('system_id'),
+      priority: Number(read('priority') || 50),
+      enabled: !!(g('enabled') && g('enabled').checked),
+      digital: !!(g('digital') && g('digital').checked),
       mode: 'NFM',
     };
   });
@@ -298,20 +415,24 @@ function collectConfig() {
     const g = (n) => card.querySelector(`[data-sf="${n}"]`);
     const feeds = [...card.querySelectorAll('[data-fi]')].map((fr) => {
       const f = (n) => fr.querySelector(`[data-ff="${n}"]`);
+      const fv = (n) => { const el = f(n); return el ? el.value : ''; };
       return {
-        channel_id: f('channel_id').value,
-        lmr_username: f('lmr_username').value,
-        lmr_password: f('lmr_password').value,
-        zello_username: f('zello_username').value,
-        zello_password: f('zello_password').value,
-        zello_mesh_channel: Number(f('zello_mesh_channel').value || 0),
+        channel_id: fv('channel_id'),
+        lmr_username: fv('lmr_username'),
+        lmr_password: fv('lmr_password'),
+        zello_username: fv('zello_username'),
+        zello_password: fv('zello_password'),
+        zello_mesh_channel: Number(fv('zello_mesh_channel') || 0),
       };
     });
+    const id = (g('id') && g('id').value) || 'primary';
+    const prev = (cfg.servers || []).find((s) => s.id === id) || {};
     return {
-      id: g('id').value || 'primary',
-      host: g('host').value,
-      port: Number(g('port').value || 5000),
-      agency: g('agency').value,
+      ...prev,
+      id,
+      host: g('host') ? g('host').value : '',
+      port: Number((g('port') && g('port').value) || 5000),
+      agency: g('agency') ? g('agency').value : '',
       enabled: true,
       feeds,
     };
@@ -373,16 +494,33 @@ function wire() {
   document.querySelectorAll('.cl > h2').forEach((h) => h.addEventListener('click', () => h.parentElement.classList.toggle('open')));
   $('expandAll').onclick = () => document.querySelectorAll('.cl').forEach((c) => c.classList.add('open'));
   $('collapseAll').onclick = () => document.querySelectorAll('.cl').forEach((c) => c.classList.remove('open'));
-  $('viewSetup').addEventListener('input', () => { if (!suppressDirty) setDirty(true); });
-  $('viewSetup').addEventListener('change', () => { if (!suppressDirty) setDirty(true); });
-  $('addChannel').onclick = () => { cfg.channels = cfg.channels || []; cfg.channels.push({ enabled: true, tone_type: 'none', mode: 'NFM', priority: 50 }); renderSetup(); setDirty(true); };
+  $('viewSetup').addEventListener('input', (e) => {
+    if (suppressDirty) return;
+    const el = e.target;
+    if (!el || !el.matches || !el.matches('input, select, textarea') || isToggleField(el)) return;
+    paintField(el);
+  });
+  $('viewSetup').addEventListener('focusout', (e) => {
+    if (suppressDirty) return;
+    const el = e.target;
+    if (!el || !el.classList || isToggleField(el)) return;
+    if (el.classList.contains('field-dirty')) queueSave(el);
+  });
+  $('viewSetup').addEventListener('change', (e) => {
+    if (suppressDirty) return;
+    const el = e.target;
+    if (!isToggleField(el)) return;
+    paintField(el);
+    if (el.classList.contains('field-dirty')) queueSave(el);
+  });
+  $('addChannel').onclick = () => { cfg.channels = cfg.channels || []; cfg.channels.push({ enabled: true, tone_type: 'none', mode: 'NFM', priority: 50 }); renderSetup(); queueSave(); };
   const mergePreset = (list) => {
     cfg.channels = cfg.channels || [];
     const have = new Set(cfg.channels.map((c) => c.id));
     let added = false;
     list.forEach((c) => { if (!have.has(c.id)) { cfg.channels.push(c); added = true; } });
     renderSetup();
-    if (added) setDirty(true);
+    if (added) queueSave();
   };
   $('addVhfMutual').onclick = () => mergePreset([
     { id:'vcall10', name:'VCALL10', frequency_mhz:155.7525, tone_type:'none', enabled:true, mode:'NFM', priority:40 },
@@ -397,9 +535,9 @@ function wire() {
     { id:'utac42', name:'UTAC42', frequency_mhz:453.7125, tone_type:'none', enabled:true, mode:'NFM', priority:52 },
     { id:'utac43', name:'UTAC43', frequency_mhz:453.8625, tone_type:'none', enabled:true, mode:'NFM', priority:53 },
   ]);
-  $('addServer').onclick = () => { cfg.servers = cfg.servers || []; cfg.servers.push({ id: 'primary', port: 5000, feeds: [] }); renderSetup(); setDirty(true); };
-  $('addSystem').onclick = () => { cfg.systems = cfg.systems || []; cfg.systems.push({ protocol: 'dmr', kind: 'conventional' }); renderSetup(); setDirty(true); };
-  $('addDigRoute').onclick = () => { cfg.digital = cfg.digital || { routes: [] }; cfg.digital.routes = cfg.digital.routes || []; cfg.digital.routes.push({}); renderSetup(); setDirty(true); };
+  $('addServer').onclick = () => { cfg.servers = cfg.servers || []; cfg.servers.push({ id: 'primary', port: 5000, feeds: [] }); renderSetup(); queueSave(); };
+  $('addSystem').onclick = () => { cfg.systems = cfg.systems || []; cfg.systems.push({ protocol: 'dmr', kind: 'conventional' }); renderSetup(); queueSave(); };
+  $('addDigRoute').onclick = () => { cfg.digital = cfg.digital || { routes: [] }; cfg.digital.routes = cfg.digital.routes || []; cfg.digital.routes.push({}); renderSetup(); queueSave(); };
   $('confirmNo').onclick = () => closeConfirm();
   $('confirmYes').onclick = () => {
     const action = confirmAction;
@@ -413,30 +551,24 @@ function wire() {
       const i = Number(t.dataset.rmCh);
       const ch = (cfg.channels || [])[i];
       const name = (ch && (ch.name || ch.id)) || 'this channel';
-      askConfirm('Remove channel?', `Remove ${name}? This is not saved until you tap Save.`, () => {
+      askConfirm('Remove channel?', `Remove ${name}?`, () => {
         cfg.channels.splice(i, 1);
         renderSetup();
-        setDirty(true);
+        queueSave();
       });
     }
-    if (t.dataset.rmSrv != null) { cfg.servers.splice(Number(t.dataset.rmSrv), 1); renderSetup(); setDirty(true); }
-    if (t.dataset.rmSys != null) { cfg.systems.splice(Number(t.dataset.rmSys), 1); renderSetup(); setDirty(true); }
-    if (t.dataset.rmRoute != null) { cfg.digital.routes.splice(Number(t.dataset.rmRoute), 1); renderSetup(); setDirty(true); }
+    if (t.dataset.rmSrv != null) { cfg.servers.splice(Number(t.dataset.rmSrv), 1); renderSetup(); queueSave(); }
+    if (t.dataset.rmSys != null) { cfg.systems.splice(Number(t.dataset.rmSys), 1); renderSetup(); queueSave(); }
+    if (t.dataset.rmRoute != null) { cfg.digital.routes.splice(Number(t.dataset.rmRoute), 1); renderSetup(); queueSave(); }
     if (t.dataset.addFeed != null) {
       const i = Number(t.dataset.addFeed);
       cfg.servers[i].feeds = cfg.servers[i].feeds || [];
       cfg.servers[i].feeds.push({ channel_id: (cfg.channels[0] && cfg.channels[0].id) || '' });
       renderSetup();
-      setDirty(true);
+      queueSave();
     }
   });
-  $('saveCfg').onclick = async () => {
-    const body = JSON.stringify(collectConfig());
-    const source = location.hostname === '127.0.0.1' || location.hostname === 'localhost' ? 'phone' : 'web';
-    await api('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Config-Source': source }, body });
-    await loadConfig();
-    await refresh();
-  };
+  $('saveCfg').onclick = () => queueSave($('saveCfg'));
   $('discardCfg').onclick = () => loadConfig();
   $('uploadCfg').onchange = async (e) => {
     const file = e.target.files && e.target.files[0];

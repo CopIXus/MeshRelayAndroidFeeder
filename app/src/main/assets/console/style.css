@@ -41,7 +41,10 @@ th,td{padding:8px;border-bottom:1px solid #243041;text-align:left;font-size:13px
 .g{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}
 .full{grid-column:1/-1}
 .l{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
-input,select,textarea{width:100%;padding:8px 10px;border-radius:8px;border:1px solid #2a3545;background:var(--field);color:var(--text)}
+input,select,textarea{width:100%;padding:8px 10px;border-radius:8px;border:1px solid #2a3545;background:var(--field);color:var(--text);transition:border-color .15s ease,box-shadow .15s ease}
+input.field-dirty,select.field-dirty,textarea.field-dirty{border-color:#f87171;box-shadow:0 0 0 1px #f87171}
+input.field-saved,select.field-saved,textarea.field-saved{border-color:#34d399;box-shadow:0 0 0 1px #34d399;animation:fieldsaved .9s ease}
+@keyframes fieldsaved{0%{background-color:rgba(52,211,153,.45)}100%{background-color:var(--field)}}
 .row{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;align-items:center}
 .chn{background:var(--card2);border-radius:12px;padding:12px;margin-bottom:10px}
 .sw{display:inline-flex;align-items:center;gap:8px;font-size:13px}
@@ -53,9 +56,7 @@ input,select,textarea{width:100%;padding:8px 10px;border-radius:8px;border:1px s
 .chcard{background:var(--card2);border-radius:12px;padding:12px;position:relative;overflow:hidden}
 .chcard .top{display:flex;justify-content:space-between;gap:8px;align-items:center;position:relative;z-index:1}
 .chcard .hint{position:relative;z-index:1}
-.ch-fault{margin-top:8px;overflow:hidden;border-radius:8px;background:#7f1d1d;color:#fecaca;font-size:13px;font-weight:700}
-.ch-fault span{display:inline-block;padding:6px 0;white-space:nowrap;animation:chfault 18s linear infinite}
-@keyframes chfault{from{transform:translateX(8%)}to{transform:translateX(-100%)}}
+.ch-fault{margin-top:8px;border-radius:8px;background:#7f1d1d;color:#fecaca;font-size:13px;font-weight:700;padding:6px 8px;overflow-wrap:anywhere}
 .chcard .ch-wf{display:block;width:100%;height:28px;margin-top:8px;border-radius:6px;background:#0a0e14}
 table .ch-wf{display:block;width:100%;height:18px;border-radius:4px;background:#0a0e14;margin-top:4px}
 .savebar{position:sticky;bottom:0;background:linear-gradient(180deg,transparent,var(--bg) 28%);padding:12px 0 4px;margin-top:8px}
