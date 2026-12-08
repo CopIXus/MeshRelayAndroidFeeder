@@ -406,7 +406,7 @@ class FeederEngine(private val context: Context) {
         val session = sessions.entries.firstOrNull { it.key.contains("|${ch.id}|") }?.value
         if (session != null && !session.online()) {
             val why = session.lastError().ifBlank { "not connected" }
-            return "Audio is not reaching MeshRelay ($why). The phone client still speaks plaintext MRS1; the server requires a secure login."
+            return "Audio is not reaching MeshRelay ($why)."
         }
         return ""
     }
