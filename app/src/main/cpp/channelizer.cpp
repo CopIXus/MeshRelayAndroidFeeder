@@ -1,3 +1,13 @@
+/*
+ * JNI (class us.copix.meshrelay.feeder.audio.FftChannelizer, member functions):
+ *
+ *   external fun nativeCreate(sampleRate: Double, audioRate: Int, maxChannels: Int): Long
+ *   external fun nativeDestroy(handle: Long)
+ *   external fun nativeSetChannel(handle: Long, index: Int, offsetHz: Double)   // NaN = off
+ *   external fun nativeProcess(handle: Long, iq: FloatArray): Array<FloatArray>
+ *       One FloatArray per slot (size maxChannels); unused/idle slots are empty arrays.
+ */
+
 #include "channelizer.h"
 
 #include <jni.h>
@@ -5,8 +15,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
-#include <mutex>
+#include <cstdint>
 #include <vector>
 
 extern "C" {
@@ -19,8 +28,12 @@ extern "C" {
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
-constexpr double kChannelHalfBwHz = 8000.0;
+constexpr double kTargetBinHz = 1500.0;
+constexpr double kMinBasebandRate = 32000.0;
+constexpr double kPassHalfHz = 6500.0;
+constexpr double kStopHalfHz = 9500.0;
 constexpr double kDeviationHz = 5000.0;
+constexpr double kAudioTransitionHz = 3000.0;
 
 int nextPow2(int v) {
     int p = 1;
@@ -29,186 +42,294 @@ int nextPow2(int v) {
 }
 
 int chooseFftSize(double sampleRate) {
-    // Target ~1–1.5 kHz bins so ±8 kHz covers several bins.
-    int n = static_cast<int>(sampleRate / 1200.0);
-    n = nextPow2(std::max(1024, n));
-    return std::min(n, 8192);
+    int n = nextPow2(std::max(1, static_cast<int>(std::ceil(sampleRate / kTargetBinHz))));
+    return std::max(1024, std::min(8192, n));
 }
 
-struct ChannelState {
+std::vector<float> designLowPass(double rate, double cutoffHz, double transitionHz) {
+    int taps = static_cast<int>(std::ceil(3.3 * rate / transitionHz)) | 1;
+    taps = std::max(15, std::min(129, taps));
+    std::vector<float> h(static_cast<size_t>(taps));
+    const double fc = cutoffHz / rate;
+    const int mid = taps / 2;
+    double sum = 0.0;
+    for (int i = 0; i < taps; ++i) {
+        int k = i - mid;
+        double sinc = (k == 0) ? 2.0 * fc : std::sin(2.0 * kPi * fc * k) / (kPi * k);
+        double w = 0.54 - 0.46 * std::cos(2.0 * kPi * i / (taps - 1));
+        h[static_cast<size_t>(i)] = static_cast<float>(sinc * w);
+        sum += sinc * w;
+    }
+    for (auto& v : h) v = static_cast<float>(v / sum);
+    return h;
+}
+
+struct ChannelSlot {
     bool active = false;
     double offsetHz = 0.0;
-    double prevI = 1.0;
-    double prevQ = 0.0;
-    double resampleAcc = 0.0;
-    double lpY = 0.0;
-    std::vector<float> pcmOut;
-    // Baseband IFFT workspace (fixed size once configured).
-    int bbSize = 0;
-    kiss_fft_cfg ifft = nullptr;
+    int k0 = 0;
+    std::vector<int> srcBin;
+    std::vector<float> weight;
     std::vector<kiss_fft_cpx> bbIn;
     std::vector<kiss_fft_cpx> bbOut;
+    std::vector<kiss_fft_cpx> tail;
+    bool haveTail = false;
+
+    double fineR = 1.0, fineI = 0.0;
+    double fineStepR = 1.0, fineStepI = 0.0;
+    int fineRenorm = 0;
+
+    float prevR = 1.0f, prevI = 0.0f;
+
+    std::vector<float> firHist;
+    int firPos = 0;
+
+    double tNext = 0.0;
+    float prevY = 0.0f;
+
+    std::vector<float> pcm;
 };
 
 }  // namespace
 
 struct Channelizer {
-    double sampleRate = 0;
+    double sampleRate = 0.0;
     int audioRate = 16000;
     int maxChannels = 0;
     int fftSize = 0;
     int hop = 0;
-    kiss_fft_cfg fft = nullptr;
+    int bbSize = 0;
+    double binHz = 0.0;
+    double bbRate = 0.0;
+    double resampleStep = 1.0;
+    kiss_fft_cfg fwd = nullptr;
+    kiss_fft_cfg inv = nullptr;
+    std::vector<float> window;
+    std::vector<kiss_fft_cpx> input;
+    size_t inputHead = 0;
     std::vector<kiss_fft_cpx> timeBuf;
     std::vector<kiss_fft_cpx> freqBuf;
-    std::vector<float> window;
-    std::vector<float> iqRing;  // interleaved pending IQ
-    std::vector<ChannelState> channels;
-    std::vector<float*> outPtrs;
-    std::vector<int> outCounts;
+    std::vector<float> audioFir;
+    int64_t block = 0;
+    std::vector<ChannelSlot> slots;
 };
 
+namespace {
+
+void resetSlotState(Channelizer* c, ChannelSlot& s) {
+    s.bbIn.assign(static_cast<size_t>(c->bbSize), kiss_fft_cpx{0, 0});
+    s.bbOut.assign(static_cast<size_t>(c->bbSize), kiss_fft_cpx{0, 0});
+    s.tail.assign(static_cast<size_t>(c->bbSize / 2), kiss_fft_cpx{0, 0});
+    s.haveTail = false;
+    s.fineR = 1.0;
+    s.fineI = 0.0;
+    s.fineRenorm = 0;
+    s.prevR = 1.0f;
+    s.prevI = 0.0f;
+    s.firHist.assign(c->audioFir.size() * 2, 0.0f);
+    s.firPos = 0;
+    s.tNext = 0.0;
+    s.prevY = 0.0f;
+    s.pcm.clear();
+}
+
+void emitBaseband(Channelizer* c, ChannelSlot& s, float zr, float zi) {
+    // Residual shift: channel center sits between FFT bins.
+    float r = static_cast<float>(zr * s.fineR - zi * s.fineI);
+    float i = static_cast<float>(zr * s.fineI + zi * s.fineR);
+    double nr = s.fineR * s.fineStepR - s.fineI * s.fineStepI;
+    double ni = s.fineR * s.fineStepI + s.fineI * s.fineStepR;
+    s.fineR = nr;
+    s.fineI = ni;
+    if (++s.fineRenorm >= 1024) {
+        s.fineRenorm = 0;
+        double mag = std::sqrt(s.fineR * s.fineR + s.fineI * s.fineI);
+        if (mag > 0) {
+            s.fineR /= mag;
+            s.fineI /= mag;
+        }
+    }
+
+    float dot = r * s.prevR + i * s.prevI;
+    float cross = i * s.prevR - r * s.prevI;
+    s.prevR = r;
+    s.prevI = i;
+    float det = (dot == 0.0f && cross == 0.0f) ? 0.0f : std::atan2(cross, dot);
+    float audio = static_cast<float>(det * c->bbRate / (2.0 * kPi) / kDeviationHz);
+
+    const int taps = static_cast<int>(c->audioFir.size());
+    s.firHist[static_cast<size_t>(s.firPos)] = audio;
+    s.firHist[static_cast<size_t>(s.firPos + taps)] = audio;
+    s.firPos = (s.firPos + 1) % taps;
+    const float* h = c->audioFir.data();
+    const float* x = s.firHist.data() + s.firPos;
+    float y = 0.0f;
+    for (int k = 0; k < taps; ++k) y += h[k] * x[k];
+
+    s.tNext -= 1.0;
+    while (s.tNext <= 0.0) {
+        float frac = static_cast<float>(1.0 + s.tNext);
+        float v = s.prevY + frac * (y - s.prevY);
+        s.pcm.push_back(std::max(-1.0f, std::min(1.0f, v)));
+        s.tNext += c->resampleStep;
+    }
+    s.prevY = y;
+}
+
+void processBlock(Channelizer* c) {
+    const int N = c->fftSize;
+    const int M = c->bbSize;
+    const kiss_fft_cpx* in = c->input.data() + c->inputHead;
+    for (int n = 0; n < N; ++n) {
+        float w = c->window[static_cast<size_t>(n)];
+        c->timeBuf[static_cast<size_t>(n)].r = in[n].r * w;
+        c->timeBuf[static_cast<size_t>(n)].i = in[n].i * w;
+    }
+    kiss_fft(c->fwd, c->timeBuf.data(), c->freqBuf.data());
+
+    const float scale = 1.0f / static_cast<float>(N);
+    for (auto& s : c->slots) {
+        if (!s.active) continue;
+        for (int j = 0; j < M; ++j) {
+            const kiss_fft_cpx& X = c->freqBuf[static_cast<size_t>(s.srcBin[static_cast<size_t>(j)])];
+            float w = s.weight[static_cast<size_t>(j)];
+            s.bbIn[static_cast<size_t>(j)].r = X.r * w;
+            s.bbIn[static_cast<size_t>(j)].i = X.i * w;
+        }
+        kiss_fft(c->inv, s.bbIn.data(), s.bbOut.data());
+
+        // Block b starts at global sample b*hop; shifting bin k0 to DC in block-local time
+        // leaves a phase of exp(+j*2*pi*k0*b*hop/N) that must be removed for continuity.
+        int64_t kk = ((static_cast<int64_t>(s.k0) % N) + N) % N;
+        int64_t prod = (kk * (c->block % N)) % N;
+        prod = (prod * c->hop) % N;
+        double ang = -2.0 * kPi * static_cast<double>(prod) / N;
+        float rr = static_cast<float>(std::cos(ang)) * scale;
+        float ri = static_cast<float>(std::sin(ang)) * scale;
+
+        const int half = M / 2;
+        for (int m = 0; m < M; ++m) {
+            kiss_fft_cpx& z = s.bbOut[static_cast<size_t>(m)];
+            float zr = z.r * rr - z.i * ri;
+            float zi = z.r * ri + z.i * rr;
+            z.r = zr;
+            z.i = zi;
+        }
+        if (s.haveTail) {
+            for (int m = 0; m < half; ++m) {
+                emitBaseband(c, s,
+                             s.tail[static_cast<size_t>(m)].r + s.bbOut[static_cast<size_t>(m)].r,
+                             s.tail[static_cast<size_t>(m)].i + s.bbOut[static_cast<size_t>(m)].i);
+            }
+        }
+        for (int m = 0; m < half; ++m) s.tail[static_cast<size_t>(m)] = s.bbOut[static_cast<size_t>(m + half)];
+        s.haveTail = true;
+    }
+
+    c->inputHead += static_cast<size_t>(c->hop);
+    c->block++;
+}
+
+}  // namespace
+
 Channelizer* channelizer_create(double sampleRate, int audioRate, int maxChannels) {
-    if (sampleRate < 1e3 || audioRate < 1000 || maxChannels < 1) return nullptr;
+    if (!(sampleRate >= 8000.0) || audioRate < 4000 || maxChannels < 1) return nullptr;
     auto* c = new Channelizer();
     c->sampleRate = sampleRate;
     c->audioRate = audioRate;
     c->maxChannels = maxChannels;
     c->fftSize = chooseFftSize(sampleRate);
     c->hop = c->fftSize / 2;
-    c->fft = kiss_fft_alloc(c->fftSize, 0, nullptr, nullptr);
-    c->timeBuf.resize(c->fftSize);
-    c->freqBuf.resize(c->fftSize);
-    c->window.resize(c->fftSize);
-    for (int i = 0; i < c->fftSize; ++i) {
-        c->window[i] = static_cast<float>(0.5 - 0.5 * std::cos(2.0 * kPi * i / (c->fftSize - 1)));
+    c->binHz = sampleRate / c->fftSize;
+    c->bbSize = std::max(8, std::min(c->fftSize, nextPow2(static_cast<int>(std::ceil(kMinBasebandRate / c->binHz)))));
+    c->bbRate = sampleRate * c->bbSize / c->fftSize;
+    c->resampleStep = c->bbRate / audioRate;
+    c->fwd = kiss_fft_alloc(c->fftSize, 0, nullptr, nullptr);
+    c->inv = kiss_fft_alloc(c->bbSize, 1, nullptr, nullptr);
+    c->window.resize(static_cast<size_t>(c->fftSize));
+    // Periodic Hann: sums to exactly 1 at 50 % overlap.
+    for (int n = 0; n < c->fftSize; ++n) {
+        c->window[static_cast<size_t>(n)] = static_cast<float>(0.5 - 0.5 * std::cos(2.0 * kPi * n / c->fftSize));
     }
-    c->channels.resize(maxChannels);
-    c->outPtrs.resize(maxChannels, nullptr);
-    c->outCounts.resize(maxChannels, 0);
-    // Baseband size: bins covering ±8 kHz, power of 2, at least 16.
-    const double binHz = sampleRate / c->fftSize;
-    int halfBins = static_cast<int>(std::ceil(kChannelHalfBwHz / binHz));
-    int bb = nextPow2(std::max(16, 2 * halfBins + 1));
-    for (auto& ch : c->channels) {
-        ch.bbSize = bb;
-        ch.ifft = kiss_fft_alloc(bb, 1, nullptr, nullptr);
-        ch.bbIn.assign(bb, kiss_fft_cpx{0, 0});
-        ch.bbOut.assign(bb, kiss_fft_cpx{0, 0});
-    }
-    ALOGI("create rate=%.0f audio=%d fft=%d hop=%d bb=%d chans=%d",
-          sampleRate, audioRate, c->fftSize, c->hop, bb, maxChannels);
+    c->timeBuf.resize(static_cast<size_t>(c->fftSize));
+    c->freqBuf.resize(static_cast<size_t>(c->fftSize));
+    double cutoff = std::min(6000.0, 0.42 * audioRate);
+    c->audioFir = designLowPass(c->bbRate, cutoff, kAudioTransitionHz);
+    c->slots.resize(static_cast<size_t>(maxChannels));
+    for (auto& s : c->slots) resetSlotState(c, s);
+    ALOGI("create fs=%.0f audio=%d fft=%d hop=%d bin=%.1fHz bb=%d bbRate=%.0f taps=%zu slots=%d",
+          sampleRate, audioRate, c->fftSize, c->hop, c->binHz, c->bbSize, c->bbRate,
+          c->audioFir.size(), maxChannels);
     return c;
 }
 
 void channelizer_destroy(Channelizer* c) {
     if (!c) return;
-    if (c->fft) kiss_fft_free(c->fft);
-    for (auto& ch : c->channels) {
-        if (ch.ifft) kiss_fft_free(ch.ifft);
-    }
+    kiss_fft_free(c->fwd);
+    kiss_fft_free(c->inv);
     delete c;
 }
 
 void channelizer_set_channel(Channelizer* c, int index, double offsetHz) {
     if (!c || index < 0 || index >= c->maxChannels) return;
-    c->channels[index].active = true;
-    c->channels[index].offsetHz = offsetHz;
-    c->channels[index].prevI = 1.0;
-    c->channels[index].prevQ = 0.0;
-    c->channels[index].resampleAcc = 0.0;
-    c->channels[index].lpY = 0.0;
-}
+    ChannelSlot& s = c->slots[static_cast<size_t>(index)];
+    if (std::isnan(offsetHz) || std::fabs(offsetHz) + kStopHalfHz >= c->sampleRate / 2.0) {
+        s.active = false;
+        s.pcm.clear();
+        return;
+    }
+    if (s.active && s.offsetHz == offsetHz) return;
 
-static void processHop(Channelizer* c) {
     const int N = c->fftSize;
-    // Load windowed IQ from ring (first 2*N floats = N complex samples).
-    for (int i = 0; i < N; ++i) {
-        float I = c->iqRing[i * 2];
-        float Q = c->iqRing[i * 2 + 1];
-        float w = c->window[i];
-        c->timeBuf[i].r = I * w;
-        c->timeBuf[i].i = Q * w;
-    }
-    kiss_fft(c->fft, c->timeBuf.data(), c->freqBuf.data());
-
-    const double binHz = c->sampleRate / N;
-    const double bbRate = c->sampleRate * (static_cast<double>(c->channels[0].bbSize) / N);
-    const double audioStep = bbRate / c->audioRate;
-    // One-pole LPF ~8 kHz at baseband rate.
-    const double lpAlpha = 1.0 - std::exp(-2.0 * kPi * 8000.0 / bbRate);
-
-    for (int ci = 0; ci < c->maxChannels; ++ci) {
-        auto& ch = c->channels[ci];
-        if (!ch.active) continue;
-
-        // Center bin for this channel (kiss_fft: bin k = k * fs/N, negative via wrap).
-        double centerBin = ch.offsetHz / binHz;
-        int center = static_cast<int>(std::lround(centerBin));
-        int half = ch.bbSize / 2;
-        std::fill(ch.bbIn.begin(), ch.bbIn.end(), kiss_fft_cpx{0, 0});
-        for (int k = -half; k < half; ++k) {
-            int src = center + k;
-            src %= N;
-            if (src < 0) src += N;
-            int dst = k < 0 ? k + ch.bbSize : k;
-            ch.bbIn[dst] = c->freqBuf[src];
+    const int M = c->bbSize;
+    s.offsetHz = offsetHz;
+    s.k0 = static_cast<int>(std::lround(offsetHz / c->binHz));
+    s.srcBin.assign(static_cast<size_t>(M), 0);
+    s.weight.assign(static_cast<size_t>(M), 0.0f);
+    for (int j = 0; j < M; ++j) {
+        int rel = j < M / 2 ? j : j - M;
+        int bin = ((s.k0 + rel) % N + N) % N;
+        double fRel = std::fabs((s.k0 + rel) * c->binHz - offsetHz);
+        double w = 0.0;
+        if (fRel <= kPassHalfHz) {
+            w = 1.0;
+        } else if (fRel < kStopHalfHz) {
+            w = 0.5 + 0.5 * std::cos(kPi * (fRel - kPassHalfHz) / (kStopHalfHz - kPassHalfHz));
         }
-        kiss_fft(ch.ifft, ch.bbIn.data(), ch.bbOut.data());
-
-        // Scale IFFT (kiss inverse is unnormalized).
-        const float inv = 1.0f / static_cast<float>(ch.bbSize);
-        for (int i = 0; i < ch.bbSize; ++i) {
-            double I = ch.bbOut[i].r * inv;
-            double Q = ch.bbOut[i].i * inv;
-            double det = std::atan2(ch.prevI * Q - ch.prevQ * I, ch.prevI * I + ch.prevQ * Q);
-            ch.prevI = I;
-            ch.prevQ = Q;
-            double devHz = det * bbRate / (2.0 * kPi);
-            double audio = std::max(-1.0, std::min(1.0, devHz / kDeviationHz));
-            ch.lpY += lpAlpha * (audio - ch.lpY);
-
-            ch.resampleAcc += 1.0;
-            while (ch.resampleAcc >= audioStep) {
-                ch.resampleAcc -= audioStep;
-                ch.pcmOut.push_back(static_cast<float>(ch.lpY));
-            }
-        }
+        s.srcBin[static_cast<size_t>(j)] = bin;
+        s.weight[static_cast<size_t>(j)] = static_cast<float>(w);
     }
-
-    // Consume hop samples from ring (keep overlap).
-    const int dropFloats = c->hop * 2;
-    if (static_cast<int>(c->iqRing.size()) >= dropFloats) {
-        c->iqRing.erase(c->iqRing.begin(), c->iqRing.begin() + dropFloats);
-    }
+    double residualHz = offsetHz - s.k0 * c->binHz;
+    double step = -2.0 * kPi * residualHz / c->bbRate;
+    s.fineStepR = std::cos(step);
+    s.fineStepI = std::sin(step);
+    resetSlotState(c, s);
+    s.active = true;
 }
 
 int channelizer_process(Channelizer* c, const float* iqInterleaved, int iqFloatCount,
                         float** outPcmByChannel, int* outSamplesByChannel) {
-    if (!c || !iqInterleaved || iqFloatCount < 2) {
-        if (c) {
-            for (int i = 0; i < c->maxChannels; ++i) {
-                outPcmByChannel[i] = nullptr;
-                outSamplesByChannel[i] = 0;
-            }
+    if (!c) return 0;
+    for (auto& s : c->slots) s.pcm.clear();
+    if (iqInterleaved && iqFloatCount >= 2) {
+        const int pairs = iqFloatCount / 2;
+        c->input.reserve(c->input.size() + static_cast<size_t>(pairs));
+        for (int n = 0; n < pairs; ++n) {
+            c->input.push_back(kiss_fft_cpx{iqInterleaved[2 * n], iqInterleaved[2 * n + 1]});
         }
-        return 0;
-    }
-    for (auto& ch : c->channels) ch.pcmOut.clear();
-    c->iqRing.insert(c->iqRing.end(), iqInterleaved, iqInterleaved + iqFloatCount);
-    const int need = c->fftSize * 2;
-    while (static_cast<int>(c->iqRing.size()) >= need) {
-        processHop(c);
+        while (c->input.size() - c->inputHead >= static_cast<size_t>(c->fftSize)) {
+            processBlock(c);
+        }
+        if (c->inputHead > 0) {
+            c->input.erase(c->input.begin(), c->input.begin() + static_cast<long>(c->inputHead));
+            c->inputHead = 0;
+        }
     }
     for (int i = 0; i < c->maxChannels; ++i) {
-        auto& ch = c->channels[i];
-        if (!ch.pcmOut.empty()) {
-            outPcmByChannel[i] = ch.pcmOut.data();
-            outSamplesByChannel[i] = static_cast<int>(ch.pcmOut.size());
-        } else {
-            outPcmByChannel[i] = nullptr;
-            outSamplesByChannel[i] = 0;
-        }
+        ChannelSlot& s = c->slots[static_cast<size_t>(i)];
+        bool has = s.active && !s.pcm.empty();
+        if (outPcmByChannel) outPcmByChannel[i] = has ? s.pcm.data() : nullptr;
+        if (outSamplesByChannel) outSamplesByChannel[i] = has ? static_cast<int>(s.pcm.size()) : 0;
     }
     return c->maxChannels;
 }
@@ -216,8 +337,7 @@ int channelizer_process(Channelizer* c, const float* iqInterleaved, int iqFloatC
 extern "C" JNIEXPORT jlong JNICALL
 Java_us_copix_meshrelay_feeder_audio_FftChannelizer_nativeCreate(
         JNIEnv*, jobject, jdouble sampleRate, jint audioRate, jint maxChannels) {
-    auto* c = channelizer_create(sampleRate, audioRate, maxChannels);
-    return reinterpret_cast<jlong>(c);
+    return reinterpret_cast<jlong>(channelizer_create(sampleRate, audioRate, maxChannels));
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -235,24 +355,25 @@ Java_us_copix_meshrelay_feeder_audio_FftChannelizer_nativeSetChannel(
 extern "C" JNIEXPORT jobjectArray JNICALL
 Java_us_copix_meshrelay_feeder_audio_FftChannelizer_nativeProcess(
         JNIEnv* env, jobject, jlong handle, jfloatArray iq) {
-    auto* c = reinterpret_cast<Channelizer*>(handle);
-    if (!c || !iq) return nullptr;
-    jsize n = env->GetArrayLength(iq);
-    std::vector<float> buf(n);
-    env->GetFloatArrayRegion(iq, 0, n, buf.data());
-
-    std::vector<float*> outs(c->maxChannels, nullptr);
-    std::vector<int> counts(c->maxChannels, 0);
-    channelizer_process(c, buf.data(), n, outs.data(), counts.data());
-
     jclass floatArrCls = env->FindClass("[F");
+    auto* c = reinterpret_cast<Channelizer*>(handle);
+    if (!c) return env->NewObjectArray(0, floatArrCls, nullptr);
+
+    std::vector<float> buf;
+    if (iq) {
+        jsize n = env->GetArrayLength(iq);
+        buf.resize(static_cast<size_t>(n));
+        if (n > 0) env->GetFloatArrayRegion(iq, 0, n, buf.data());
+    }
+    std::vector<float*> outs(static_cast<size_t>(c->maxChannels), nullptr);
+    std::vector<int> counts(static_cast<size_t>(c->maxChannels), 0);
+    channelizer_process(c, buf.data(), static_cast<int>(buf.size()), outs.data(), counts.data());
+
     jobjectArray result = env->NewObjectArray(c->maxChannels, floatArrCls, nullptr);
     for (int i = 0; i < c->maxChannels; ++i) {
-        int m = counts[i];
+        int m = counts[static_cast<size_t>(i)];
         jfloatArray arr = env->NewFloatArray(m);
-        if (m > 0 && outs[i]) {
-            env->SetFloatArrayRegion(arr, 0, m, outs[i]);
-        }
+        if (m > 0) env->SetFloatArrayRegion(arr, 0, m, outs[static_cast<size_t>(i)]);
         env->SetObjectArrayElement(result, i, arr);
         env->DeleteLocalRef(arr);
     }

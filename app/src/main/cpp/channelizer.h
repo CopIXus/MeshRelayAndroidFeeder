@@ -1,13 +1,27 @@
 #pragma once
 
-#include <cstddef>
+/*
+ * FFT channelizer: one shared Hann-windowed FFT (50 % overlap) of the wideband IQ,
+ * per-channel bin selection + small IFFT to complex baseband, overlap-add, FM
+ * discriminator, audio low-pass and resampling to audioRate.
+ *
+ * PCM scaling matches NfmDemod.kt: +/-5 kHz deviation -> +/-1.0, clamped.
+ * Not thread-safe: one caller thread per Channelizer.
+ */
 
 struct Channelizer;
 
 Channelizer* channelizer_create(double sampleRate, int audioRate, int maxChannels);
 void channelizer_destroy(Channelizer* c);
+
+/** offsetHz is relative to the tuner center. NaN (or out of band) disables the slot. */
 void channelizer_set_channel(Channelizer* c, int index, double offsetHz);
-/** Process interleaved float IQ. Fills outPcmByChannel[i] buffers (caller-owned pointers
- *  updated to heap arrays owned by Channelizer until next process/destroy). */
+
+/**
+ * Feeds interleaved float I,Q (any length; partial blocks are buffered).
+ * On return outPcmByChannel[i] / outSamplesByChannel[i] describe the PCM produced for
+ * slot i during this call (nullptr / 0 when none). Buffers are owned by the Channelizer
+ * and stay valid until the next process or destroy call. Returns maxChannels.
+ */
 int channelizer_process(Channelizer* c, const float* iqInterleaved, int iqFloatCount,
                         float** outPcmByChannel, int* outSamplesByChannel);

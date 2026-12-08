@@ -1,46 +1,40 @@
 cmake_minimum_required(VERSION 3.22.1)
-project(meshrelay_feeder_native)
+project(meshrelay_feeder_native C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 11)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-set(TP ${CMAKE_SOURCE_DIR}/third_party)
+set(TP ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 set(OPUS_ROOT ${TP}/opus)
 
-# --- kissfft ---
+# --- kissfft (float, generic C) ---
 add_library(kissfft STATIC ${TP}/kissfft/kiss_fft.c)
 target_include_directories(kissfft PUBLIC ${TP}/kissfft)
-target_compile_definitions(kissfft PRIVATE kiss_fft_scalar=float)
+target_compile_options(kissfft PRIVATE -O3 -w)
 
-# --- libopus (float, alloca, no DNN) ---
-file(STRINGS ${CMAKE_SOURCE_DIR}/opus_sources.txt OPUS_REL_SOURCES)
+# --- libopus (float, alloca, no intrinsics / DNN) ---
+# The vendored checkout lacks opus/cmake and opus/dnn, so add_subdirectory(third_party/opus)
+# cannot work. opus_sources.txt mirrors celt_sources.mk + silk_sources.mk (common + float)
+# + opus_sources.mk; build macros come from opus_config.h, force-included into each file.
+file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/opus_sources.txt OPUS_REL_SOURCES)
 set(OPUS_ABS_SOURCES "")
 foreach(f ${OPUS_REL_SOURCES})
     list(APPEND OPUS_ABS_SOURCES ${OPUS_ROOT}/${f})
 endforeach()
-add_library(opus_static STATIC ${OPUS_ABS_SOURCES})
-target_include_directories(opus_static PUBLIC
-    ${OPUS_ROOT}/include
-    ${OPUS_ROOT}
-    ${OPUS_ROOT}/celt
-    ${OPUS_ROOT}/silk
-    ${OPUS_ROOT}/silk/float
+add_library(opus STATIC ${OPUS_ABS_SOURCES})
+target_include_directories(opus
+    PUBLIC  ${OPUS_ROOT}/include
+    PRIVATE ${OPUS_ROOT} ${OPUS_ROOT}/celt ${OPUS_ROOT}/silk ${OPUS_ROOT}/silk/float
 )
-target_compile_definitions(opus_static PRIVATE
-    OPUS_BUILD
-    FLOATING_POINT
-    USE_ALLOCA
-    HAVE_LRINT
-    HAVE_LRINTF
-    PACKAGE_VERSION="1.5.2"
+target_compile_options(opus PRIVATE
+    -O2 -w
+    "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/opus_config.h"
 )
-# Silence unused-parameter noise from vendored sources.
-if (CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
-    target_compile_options(opus_static PRIVATE -Wno-unused-parameter -Wno-shadow)
-endif()
 
-# --- mbelib (AMBE+2 for DMR) ---
-add_library(mbe_static STATIC
+# --- mbelib (ISC, AMBE+2 for DMR). Its own CMakeLists builds tests, so list sources. ---
+add_library(mbe STATIC
     ${TP}/mbelib/mbelib.c
     ${TP}/mbelib/ambe3600x2450.c
     ${TP}/mbelib/ambe3600x2400.c
@@ -48,35 +42,24 @@ add_library(mbe_static STATIC
     ${TP}/mbelib/imbe7100x4400.c
     ${TP}/mbelib/imbe7200x4400.c
 )
-target_include_directories(mbe_static PUBLIC ${TP}/mbelib)
-target_compile_definitions(mbe_static PRIVATE _USE_MATH_DEFINES)
-if (CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
-    target_compile_options(mbe_static PRIVATE -Wno-unused-parameter)
-endif()
-# Ensure C symbols are visible when linked into the C++ shared lib.
-set_target_properties(mbe_static PROPERTIES LINKER_LANGUAGE C)
+target_include_directories(mbe PUBLIC ${TP}/mbelib)
+target_compile_options(mbe PRIVATE -O2 -w)
 
-# --- feeder native shared lib ---
+# --- feeder JNI library ---
 add_library(meshrelay_native SHARED
     native_bridge.cpp
     channelizer.cpp
     opus_encoder.cpp
     dmr_decoder.cpp
 )
-
-target_include_directories(meshrelay_native PRIVATE
-    ${CMAKE_SOURCE_DIR}
-    ${TP}/kissfft
-    ${OPUS_ROOT}/include
-    ${TP}/mbelib
-)
+target_compile_options(meshrelay_native PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 
 find_library(log-lib log)
 
 target_link_libraries(meshrelay_native
     kissfft
-    opus_static
-    mbe_static
+    opus
+    mbe
     ${log-lib}
     m
 )

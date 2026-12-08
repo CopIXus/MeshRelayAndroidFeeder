@@ -1,27 +1,52 @@
+/*
+ * Conventional DMR (ETSI TS 102 361-1) voice decoder over wideband IQ, AMBE+2 via mbelib.
+ *
+ * JNI (class us.copix.meshrelay.feeder.digital.DmrDecoder, member functions):
+ *
+ *   external fun nativeProcess(iq: FloatArray, sampleRate: Double, offsetHz: Double): Array<Any>
+ *       Streaming; state is kept per Kotlin DmrDecoder instance. Returns Object[1 + R]:
+ *         [0]      IntArray(6 * R), row r = { talkgroup, timeslot, radioId, encrypted,
+ *                                            sync, pcmSampleCount }
+ *         [1 + r]  FloatArray PCM for row r, 16 kHz mono, [-1, 1]
+ *       One row per timeslot with an active call or undelivered audio. With no call, R = 1
+ *       and the row is { 0, 0, 0, 0, sync, 0 } with empty PCM.
+ *         talkgroup  group address (FLCO 0); negative = private call to unit |tg| (FLCO 3);
+ *                    0 = not decoded yet (PCM is held up to 1.5 s waiting for it)
+ *         timeslot   1 or 2 (MS-sourced bursts without CACH report 1)
+ *         encrypted  1 when EMB PI or LC privacy is set; no PCM is synthesized then
+ *         sync       1 while any DMR sync was seen in the last 300 ms
+ *       PCM may be empty on a row for an active call (no new voice in this IQ block).
+ *
+ *   external fun nativeCreate(): Long
+ *   external fun nativeProcessHandle(handle: Long, iq: FloatArray, sampleRate: Double,
+ *                                    offsetHz: Double): Array<Any>     // same result
+ *   external fun nativeDestroy(handle: Long)
+ *   external fun nativeScan(iq: FloatArray, sampleRate: Double): IntArray
+ *       Back-compat: decodes at offset 0, returns { tg, slot, radioId, encrypted, 1 } for
+ *       the first active call, else an empty array.
+ *
+ * Signal path: NCO mix -> CIC2 decimate (~192 kHz) -> FIR low-pass decimate (~48 kHz) ->
+ * FM discriminator -> resample to 48 kHz (10 samples/symbol) -> sync correlation picks
+ * symbol timing and 4FSK levels -> burst slicing (+3,+1,-1,-3 -> dibits 1,0,2,3).
+ */
+
 #include <jni.h>
 #include <android/log.h>
 
-extern "C" {
-#include <mbelib.h>
-}
-
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <deque>
+#include <memory>
 #include <mutex>
 #include <vector>
 
-/**
- * JNI:
- *   nativeProcess(iq, sampleRate, offsetHz) -> Object[] {
- *     int[]  { talkgroup, timeslot, radioId, encrypted, sync, pcmSampleCount },
- *     float[] pcm @ 16 kHz (empty if none / encrypted)
- *   }
- *   nativeScan kept for compatibility → empty int[].
- *
- * Front end: mix → 4FSK → sync/EMB → AMBE bits → mbe_processAmbe2450Dataf → upsample 8→16 kHz.
- */
+extern "C" {
+#include "mbelib.h"
+}
+
+#include "object_registry.h"
 
 #define LOG_TAG "DmrNative"
 #define ALOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -29,299 +54,913 @@ extern "C" {
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
-constexpr double kSymbolHz = 4800.0;
+constexpr int kDemodRate = 48000;
+constexpr int kSps = 10;
+constexpr int kRingSize = 8192;
+constexpr int kRingMask = kRingSize - 1;
+constexpr int kSlotSpacing = 2880;     // same-slot burst spacing: 60 ms at 48 kHz
+constexpr int kHalfSpacing = 1440;     // TS1 <-> TS2 burst spacing
+constexpr int kSyncLastDibit = 77;     // burst dibit index of the last sync symbol
+constexpr int kBurstAfter = (131 - kSyncLastDibit) * kSps + 2;
+constexpr int64_t kCallTimeout = kDemodRate;          // 1 s without voice ends a call
+constexpr int64_t kSyncHang = kDemodRate * 3 / 10;    // 300 ms
+constexpr size_t kMaxHeldPcm = 16000 * 3 / 2;         // 1.5 s waiting for talkgroup
+constexpr size_t kMaxHeldFrames = 18;                 // one superframe
+constexpr float kAmbeGain = 7.0f / 32768.0f;          // mbelib float -> [-1, 1]
+constexpr float kMaxSliceError = 0.25f;               // mean |v - level|, levels at +/-1, +/-1/3
 
-// Published DMR sync patterns (48 bits = 24 dibits), same as Kotlin DmrSync.
-const uint64_t kBsVoice = 0x755FD7DF75F7ULL;
-const uint64_t kMsVoice = 0xD5D7F77FD757ULL;
-const uint64_t kBsData  = 0xDFF57D75DF5DULL;
-const uint64_t kMsData  = 0x7F7D5DD57DFDULL;
-
-int dibitOf(uint64_t pattern, int i) {
-    return static_cast<int>((pattern >> ((23 - i) * 2)) & 3ULL);
-}
-
-int quantize(double hz) {
-    if (hz >= 1296.0) return 1;
-    if (hz >= 0.0) return 0;
-    if (hz >= -1296.0) return 2;
-    return 3;
-}
-
-struct DmrState {
-    double lo = 0;
-    double acc = 0;
-    double prevI = 0;
-    double prevQ = 0;
-    double bucket = 0;
-    int bucketN = 0;
-    std::deque<int> dibits;
-    // Superframe / LC assembly
-    int talkgroup = 0;
-    int radioId = 0;
-    int encrypted = 0;
-    int timeslot = 1;
-    bool sync = false;
-    // mbelib
-    mbe_parms cur{}, prev{}, prevEnh{};
-    bool mbeInit = false;
-    std::vector<float> pcm16k;
+// ---------------------------------------------------------------------------
+// Sync patterns (48 bits). All symbols are +3 (dibit 01) or -3 (dibit 11).
+// ---------------------------------------------------------------------------
+struct SyncPattern {
+    uint64_t bits;
+    bool voice;
+    bool bs;     // base-station sourced: CACH precedes each burst
+    int slot;    // fixed slot for MS / direct mode, -1 = from CACH
+    int8_t sign[24];
+    int nPlus;
 };
 
-std::mutex gMu;
-DmrState gState;
-
-bool matchSync(const std::deque<int>& d, uint64_t pattern) {
-    if (d.size() < 24) return false;
-    int score = 0, inv = 0;
-    for (int n = 0; n < 24; ++n) {
-        int got = d[d.size() - 24 + n];
-        int want = dibitOf(pattern, n);
-        if (got == want) score++;
-        if ((3 - got) == want) inv++;
+SyncPattern makePattern(uint64_t bits, bool voice, bool bs, int slot) {
+    SyncPattern p{bits, voice, bs, slot, {}, 0};
+    for (int j = 0; j < 24; ++j) {
+        int d = static_cast<int>((bits >> ((23 - j) * 2)) & 3u);
+        p.sign[j] = (d == 1) ? 1 : -1;
+        if (d == 1) p.nPlus++;
     }
-    return score >= 18 || inv >= 18;
+    return p;
 }
 
-bool anyVoiceSync(const std::deque<int>& d) {
-    return matchSync(d, kBsVoice) || matchSync(d, kMsVoice);
+const SyncPattern kPatterns[] = {
+    makePattern(0x755FD7DF75F7ULL, true, true, -1),   // BS sourced voice
+    makePattern(0xDFF57D75DF5DULL, false, true, -1),  // BS sourced data
+    makePattern(0x7F7D5DD57DFDULL, true, false, 0),   // MS sourced voice
+    makePattern(0xD5D7F77FD757ULL, false, false, 0),  // MS sourced data
+    makePattern(0x5D577F7757FFULL, true, false, 0),   // direct mode TS1 voice
+    makePattern(0xF7FDD5DDFD55ULL, false, false, 0),  // direct mode TS1 data
+    makePattern(0x7DFFD5F55D5FULL, true, false, 1),   // direct mode TS2 voice
+    makePattern(0xD7557F5FF7F5ULL, false, false, 1),  // direct mode TS2 data
+};
+constexpr int kPatternCount = sizeof(kPatterns) / sizeof(kPatterns[0]);
+
+// ---------------------------------------------------------------------------
+// GF(256) / RS(12,9) for full LC (voice LC header / terminator)
+// ---------------------------------------------------------------------------
+uint8_t gfMul(uint8_t a, uint8_t b) {
+    uint16_t r = 0;
+    uint16_t x = a;
+    while (b) {
+        if (b & 1) r ^= x;
+        x <<= 1;
+        if (x & 0x100) x ^= 0x11D;
+        b >>= 1;
+    }
+    return static_cast<uint8_t>(r);
 }
 
-bool anyDataSync(const std::deque<int>& d) {
-    return matchSync(d, kBsData) || matchSync(d, kMsData);
-}
-
-/** Unpack 9-byte AMBE frame (72 bits coded) into 49 AMBE parameter bits via mbelib ECC path.
- *  DMR packs three 72-bit AMBE frames per 264-bit burst (with sync/EMB in the middle).
- *  We feed bits into ambe_fr[4][24] layout expected by mbe_processAmbe3600x2450Framef. */
-void bitsToAmbeFr(const uint8_t bits72[72], char ambe_fr[4][24]) {
-    // Map 72 interleaved bits into 4x24 as used by AMBE+2 half-rate (D-STAR/DMR compatible path).
-    static const int order[] = {
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-        24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-        48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71
-    };
-    std::memset(ambe_fr, 0, 4 * 24);
-    for (int i = 0; i < 72; ++i) {
-        int idx = order[i];
-        ambe_fr[idx / 24][idx % 24] = bits72[i] ? 1 : 0;
-    }
-}
-
-void extractAmbeBytes(const std::vector<int>& burstDibits, uint8_t frame[3][9]) {
-    // burstDibits: 132 dibits = 264 bits. Convert to bit array.
-    uint8_t bits[264];
-    for (int i = 0; i < 132 && i < static_cast<int>(burstDibits.size()); ++i) {
-        int d = burstDibits[i] & 3;
-        // Map dibit to two bits (ETSI dibit mapping: 01→+3, 00→+1, 10→-1, 11→-3)
-        // Our quantize used 1,0,2,3 for +3,+1,-1,-3. Bit pairs: 01,00,10,11.
-        static const int bitpair[4] = {0b00, 0b01, 0b10, 0b11}; // index by 0,1,2,3
-        int bp = bitpair[d];
-        bits[i * 2] = (bp >> 1) & 1;
-        bits[i * 2 + 1] = bp & 1;
-    }
-    // Frame layout matching common DMR AMBE packing (24-bit CACH omitted; 264-bit body):
-    // frame1: bits 0..71, frame2 straddles sync, frame3: bits 156..227 (relative to body start).
-    auto pack9 = [&](int startBit, uint8_t out[9]) {
-        for (int b = 0; b < 9; ++b) {
-            uint8_t v = 0;
-            for (int k = 0; k < 8; ++k) {
-                int idx = startBit + b * 8 + k;
-                if (idx >= 0 && idx < 264) v = static_cast<uint8_t>((v << 1) | bits[idx]);
-            }
-            out[b] = v;
-        }
-    };
-    pack9(0, frame[0]);
-    // Middle frame: first 32 bits before sync (bits 72..103), then after sync (bits 156..191).
-    for (int i = 0; i < 4; ++i) {
-        uint8_t v = 0;
-        for (int k = 0; k < 8; ++k) v = static_cast<uint8_t>((v << 1) | bits[72 + i * 8 + k]);
-        frame[1][i] = v;
-    }
-    {
-        uint8_t hi = 0, lo = 0;
-        for (int k = 0; k < 4; ++k) hi = static_cast<uint8_t>((hi << 1) | bits[104 + k]);
-        for (int k = 0; k < 4; ++k) lo = static_cast<uint8_t>((lo << 1) | bits[156 + k]);
-        frame[1][4] = static_cast<uint8_t>((hi << 4) | lo);
-    }
-    for (int i = 0; i < 4; ++i) {
-        uint8_t v = 0;
-        for (int k = 0; k < 8; ++k) v = static_cast<uint8_t>((v << 1) | bits[160 + i * 8 + k]);
-        frame[1][5 + i] = v;
-    }
-    pack9(192, frame[2]);
-}
-
-void decodeAmbeFrame(DmrState& st, const uint8_t raw9[9], std::vector<float>& out8k) {
-    if (!st.mbeInit) {
-        mbe_initMbeParms(&st.cur, &st.prev, &st.prevEnh);
-        st.mbeInit = true;
-    }
-    uint8_t bits72[72];
+/** Parity of RS(12,9), generator (x+a)(x+a^2)(x+a^3) = x^3 + 14x^2 + 56x + 64. */
+void rs129Parity(const uint8_t lc[9], uint8_t out[3]) {
+    uint8_t r2 = 0, r1 = 0, r0 = 0;
     for (int i = 0; i < 9; ++i) {
-        for (int k = 0; k < 8; ++k) {
-            bits72[i * 8 + k] = (raw9[i] >> (7 - k)) & 1;
+        uint8_t fb = lc[i] ^ r2;
+        r2 = r1 ^ gfMul(fb, 14);
+        r1 = r0 ^ gfMul(fb, 56);
+        r0 = gfMul(fb, 64);
+    }
+    out[0] = r2;
+    out[1] = r1;
+    out[2] = r0;
+}
+
+void bitsToBytes(const uint8_t* bits, int nBytes, uint8_t* out) {
+    for (int b = 0; b < nBytes; ++b) {
+        uint8_t v = 0;
+        for (int k = 0; k < 8; ++k) v = static_cast<uint8_t>((v << 1) | (bits[b * 8 + k] & 1));
+        out[b] = v;
+    }
+}
+
+int bitsToInt(const uint8_t* bits, int n) {
+    int v = 0;
+    for (int i = 0; i < n; ++i) v = (v << 1) | (bits[i] & 1);
+    return v;
+}
+
+// ---------------------------------------------------------------------------
+// AMBE+2 72-bit frame -> mbelib ambe_fr[4][24]
+//
+// The transmitted frame is a 4 x 18 block interleave of the codeword
+//   C0 (24 bits, ambe_fr[0][23..0]), C1 (23, [1][22..0]), C2 (11, [2][10..0]), C3 (14, [3][13..0])
+// read in that order: transmitted bit k carries codeword bit (k % 4) * 18 + k / 4.
+// ---------------------------------------------------------------------------
+void deinterleaveAmbe(const uint8_t* bits72, char fr[4][24]) {
+    std::memset(fr, 0, 4 * 24);
+    for (int k = 0; k < 72; ++k) {
+        int idx = (k & 3) * 18 + (k >> 2);
+        char b = static_cast<char>(bits72[k] & 1);
+        if (idx < 24) {
+            fr[0][23 - idx] = b;
+        } else if (idx < 47) {
+            fr[1][22 - (idx - 24)] = b;
+        } else if (idx < 58) {
+            fr[2][10 - (idx - 47)] = b;
+        } else {
+            fr[3][13 - (idx - 58)] = b;
         }
     }
-    char ambe_fr[4][24];
-    char ambe_d[49];
-    bitsToAmbeFr(bits72, ambe_fr);
-    int errs = 0, errs2 = 0;
-    char err_str[64] = {};
-    float aout[160];
-    mbe_processAmbe3600x2450Framef(aout, &errs, &errs2, err_str, ambe_fr, ambe_d,
-                                   &st.cur, &st.prev, &st.prevEnh, 3);
-    out8k.insert(out8k.end(), aout, aout + 160);
 }
 
-void upsample8to16(const std::vector<float>& in8, std::vector<float>& out16) {
-    out16.clear();
-    if (in8.empty()) return;
-    out16.reserve(in8.size() * 2);
-    for (size_t i = 0; i < in8.size(); ++i) {
-        float a = in8[i];
-        float b = (i + 1 < in8.size()) ? in8[i + 1] : a;
-        out16.push_back(a);
-        out16.push_back(0.5f * (a + b));
+// ---------------------------------------------------------------------------
+// Full LC fields
+// ---------------------------------------------------------------------------
+struct LinkControl {
+    int flco = -1;
+    int talkgroup = 0;
+    int source = 0;
+    bool privacy = false;
+};
+
+bool parseLc(const uint8_t lc[9], LinkControl& out) {
+    int flco = lc[0] & 0x3F;
+    if (flco != 0 && flco != 3) return false;
+    int dst = (lc[3] << 16) | (lc[4] << 8) | lc[5];
+    int src = (lc[6] << 16) | (lc[7] << 8) | lc[8];
+    out.flco = flco;
+    out.talkgroup = (flco == 0) ? dst : -dst;
+    out.source = src;
+    out.privacy = (lc[2] & 0x40) != 0;
+    return true;
+}
+
+/** Hamming(16,11,4) parity check for one embedded-LC BPTC row. */
+bool hamming16114Ok(const uint8_t* d) {
+    uint8_t p0 = d[0] ^ d[1] ^ d[2] ^ d[3] ^ d[5] ^ d[7] ^ d[8];
+    uint8_t p1 = d[1] ^ d[2] ^ d[3] ^ d[4] ^ d[6] ^ d[8] ^ d[9];
+    uint8_t p2 = d[2] ^ d[3] ^ d[4] ^ d[5] ^ d[7] ^ d[9] ^ d[10];
+    uint8_t p3 = d[0] ^ d[1] ^ d[2] ^ d[4] ^ d[6] ^ d[7] ^ d[10];
+    uint8_t p4 = d[0] ^ d[2] ^ d[5] ^ d[6] ^ d[8] ^ d[9] ^ d[10];
+    return p0 == d[11] && p1 == d[12] && p2 == d[13] && p3 == d[14] && p4 == d[15];
+}
+
+/**
+ * Embedded LC: 128 bits from bursts B..E fill an 8 x 16 matrix column by column.
+ * Rows 0-6 are Hamming(16,11,4), row 7 is column parity. Data: 11 bits from rows 0-1,
+ * 10 bits from rows 2-6; column 10 of rows 2-6 carries the 5-bit checksum
+ * (sum of the 9 LC bytes mod 31).
+ */
+bool decodeEmbeddedLc(const uint8_t raw[128], LinkControl& out) {
+    uint8_t m[8][16];
+    for (int a = 0; a < 128; ++a) m[a % 8][a / 8] = raw[a] & 1;
+
+    auto extract = [&](uint8_t lc[9]) {
+        uint8_t bits[72];
+        int p = 0;
+        for (int r = 0; r < 7; ++r) {
+            int n = (r < 2) ? 11 : 10;
+            for (int col = 0; col < n; ++col) bits[p++] = m[r][col];
+        }
+        bitsToBytes(bits, 9, lc);
+        int cs = (m[2][10] << 4) | (m[3][10] << 3) | (m[4][10] << 2) | (m[5][10] << 1) | m[6][10];
+        int sum = 0;
+        for (int i = 0; i < 9; ++i) sum += lc[i];
+        return (sum % 31) == cs;
+    };
+    auto columnParityOk = [&](int* badCol, int* badCount) {
+        int bad = 0;
+        for (int col = 0; col < 16; ++col) {
+            uint8_t x = 0;
+            for (int r = 0; r < 8; ++r) x ^= m[r][col];
+            if (x) {
+                bad++;
+                *badCol = col;
+            }
+        }
+        *badCount = bad;
+        return bad == 0;
+    };
+
+    int badCol = -1, badCols = 0;
+    bool colOk = columnParityOk(&badCol, &badCols);
+    int badRow = -1, badRows = 0;
+    for (int r = 0; r < 7; ++r) {
+        if (!hamming16114Ok(m[r])) {
+            badRow = r;
+            badRows++;
+        }
     }
-}
 
-/** Soft-parse EMB (16 bits QR) from middle of voice burst B–E: privacy + LCSS. */
-void parseEmb(const std::vector<int>& burst, DmrState& st) {
-    if (burst.size() < 132) return;
-    // Middle 24 dibits = 48 bits at positions 54..77 (dibit index).
-    // EMB is 16 bits QR-coded within embedded signalling; privacy bit indicates encryption.
-    // Lightweight: look at known EMB bit positions for privacy (bit 4 of EMB).
-    uint8_t bits[48];
-    for (int i = 0; i < 24; ++i) {
-        int d = burst[54 + i] & 3;
-        static const int bitpair[4] = {0b00, 0b01, 0b10, 0b11};
-        int bp = bitpair[d];
-        bits[i * 2] = (bp >> 1) & 1;
-        bits[i * 2 + 1] = bp & 1;
+    uint8_t lc[9];
+    if (extract(lc) && (colOk || badRows == 0)) {
+        return parseLc(lc, out);
     }
-    // Privacy flag commonly at EMB bit index 4 after QR strip — approximate from raw.
-    if (bits[4]) st.encrypted = 1;
+    if (badRows == 1 && badCols == 1) {
+        m[badRow][badCol] ^= 1;
+        if (extract(lc)) return parseLc(lc, out);
+    }
+    return false;
 }
 
-/** Very light FLC fragment: if we see group-voice LC hint, update TG from embedded bytes. */
-void softTalkgroupFromBurst(const std::vector<int>& burst, DmrState& st) {
-    // When full sync (voice A/F) carries LC, talkgroup is in the PDU. Without full BPTC,
-    // keep last known TG; default to 1 on first clear voice so routed feeds light.
-    if (st.talkgroup == 0) st.talkgroup = 1;
-    (void)burst;
+/** BPTC(196,96) data bits of a full-LC data burst -> LC bytes, verified by RS(12,9). */
+bool decodeFullLcBurst(const uint8_t bits[264], uint8_t crcMask, LinkControl& out) {
+    uint8_t raw[196];
+    std::memcpy(raw, bits, 98);
+    std::memcpy(raw + 98, bits + 166, 98);
+    uint8_t deint[196];
+    for (int i = 0; i < 196; ++i) deint[i] = raw[(i * 181) % 196];
+
+    uint8_t info[96];
+    int p = 0;
+    for (int a = 4; a <= 11; ++a) info[p++] = deint[a];
+    for (int row = 1; row < 9; ++row) {
+        int start = 1 + row * 15;
+        for (int a = start; a < start + 11; ++a) info[p++] = deint[a];
+    }
+    uint8_t bytes[12];
+    bitsToBytes(info, 12, bytes);
+    uint8_t parity[3];
+    rs129Parity(bytes, parity);
+    for (int i = 0; i < 3; ++i) {
+        if (static_cast<uint8_t>(bytes[9 + i] ^ crcMask) != parity[i]) return false;
+    }
+    return parseLc(bytes, out);
 }
 
-void processBurst(DmrState& st, const std::vector<int>& burst, bool fullVoiceSync) {
-    parseEmb(burst, st);
-    softTalkgroupFromBurst(burst, st);
-    st.sync = true;
+// ---------------------------------------------------------------------------
+// RF front end: IQ at fs -> FM discriminator Hz at exactly 48 kHz
+// ---------------------------------------------------------------------------
+class FrontEnd {
+public:
+    void configure(double fs, double offsetHz) {
+        fs_ = fs;
+        offset_ = offsetHz;
+        double ang = -2.0 * kPi * offsetHz / fs;
+        stepR_ = std::cos(ang);
+        stepI_ = std::sin(ang);
+        phR_ = 1.0;
+        phI_ = 0.0;
+        renorm_ = 0;
 
-    if (st.encrypted) {
-        return;
+        d1_ = std::max(1, static_cast<int>(fs / 192000.0));
+        boxR_.assign(static_cast<size_t>(d1_), 0.0f);
+        boxI_.assign(static_cast<size_t>(d1_), 0.0f);
+        boxPos_ = 0;
+        sR_ = sI_ = 0.0;
+        accR_ = accI_ = 0.0;
+        accN_ = 0;
+        resync_ = 0;
+        const double r1 = fs / d1_;
+
+        d2_ = std::max(1, static_cast<int>(r1 / kDemodRate));
+        r2_ = r1 / d2_;
+        int taps = static_cast<int>(std::ceil(3.3 * r1 / 5000.0)) | 1;
+        taps = std::max(15, std::min(129, taps));
+        taps_.resize(static_cast<size_t>(taps));
+        const double fc = 6500.0 / r1;
+        const int mid = taps / 2;
+        double sum = 0.0;
+        for (int i = 0; i < taps; ++i) {
+            int k = i - mid;
+            double s = (k == 0) ? 2.0 * fc : std::sin(2.0 * kPi * fc * k) / (kPi * k);
+            double w = 0.54 - 0.46 * std::cos(2.0 * kPi * i / (taps - 1));
+            taps_[static_cast<size_t>(i)] = static_cast<float>(s * w);
+            sum += s * w;
+        }
+        for (auto& t : taps_) t = static_cast<float>(t / sum);
+        histR_.assign(static_cast<size_t>(taps * 2), 0.0f);
+        histI_.assign(static_cast<size_t>(taps * 2), 0.0f);
+        histPos_ = 0;
+        decim_ = 0;
+
+        prevR_ = 1.0f;
+        prevI_ = 0.0f;
+        step48_ = r2_ / kDemodRate;
+        tNext_ = 0.0;
+        prevHz_ = 0.0f;
+        ALOGI("front end fs=%.0f off=%.0f d1=%d d2=%d r2=%.1f taps=%d", fs, offsetHz, d1_, d2_, r2_, taps);
     }
 
-    uint8_t frames[3][9];
-    extractAmbeBytes(burst, frames);
-    std::vector<float> pcm8;
-    for (int f = 0; f < 3; ++f) {
-        decodeAmbeFrame(st, frames[f], pcm8);
+    bool matches(double fs, double offsetHz) const {
+        return fs == fs_ && std::fabs(offsetHz - offset_) < 0.5;
     }
-    std::vector<float> pcm16;
-    upsample8to16(pcm8, pcm16);
-    st.pcm16k.insert(st.pcm16k.end(), pcm16.begin(), pcm16.end());
-    (void)fullVoiceSync;
-}
 
-void feedIq(DmrState& st, const float* iq, int nFloats, double sampleRate, double offsetHz) {
-    st.pcm16k.clear();
-    st.sync = false;
-    const double step = 2.0 * kPi * offsetHz / sampleRate;
-    const double decim = std::max(1.0, sampleRate / kSymbolHz / 10.0);
-    std::vector<int> recentBurst;
+    template <typename Sink>
+    void process(const float* iq, int pairs, Sink&& sink) {
+        const float norm = 1.0f / static_cast<float>(d1_) / static_cast<float>(d1_);
+        for (int n = 0; n < pairs; ++n) {
+            float xr = iq[2 * n];
+            float xi = iq[2 * n + 1];
+            float mr = static_cast<float>(xr * phR_ - xi * phI_);
+            float mi = static_cast<float>(xr * phI_ + xi * phR_);
+            double nr = phR_ * stepR_ - phI_ * stepI_;
+            double ni = phR_ * stepI_ + phI_ * stepR_;
+            phR_ = nr;
+            phI_ = ni;
+            if (++renorm_ >= 4096) {
+                renorm_ = 0;
+                double mag = std::sqrt(phR_ * phR_ + phI_ * phI_);
+                phR_ /= mag;
+                phI_ /= mag;
+            }
 
-    for (int i = 0; i + 1 < nFloats; i += 2) {
-        double si = iq[i];
-        double sq = iq[i + 1];
-        double loI = std::cos(st.lo);
-        double loQ = std::sin(st.lo);
-        st.lo += step;
-        if (st.lo > 2 * kPi) st.lo -= 2 * kPi;
-        double bi = si * loI + sq * loQ;
-        double bq = sq * loI - si * loQ;
-        double det = std::atan2(st.prevI * bq - st.prevQ * bi, st.prevI * bi + st.prevQ * bq);
-        st.prevI = bi;
-        st.prevQ = bq;
-        double hz = det * sampleRate / (2.0 * kPi);
-        st.acc += 1.0;
-        if (st.acc < decim) continue;
-        st.acc -= decim;
-        st.bucket += hz;
-        st.bucketN++;
-        if (st.bucketN < 10) continue;
-        int sym = quantize(st.bucket / st.bucketN);
-        st.bucket = 0;
-        st.bucketN = 0;
-        st.dibits.push_back(sym);
-        while (st.dibits.size() > 200) st.dibits.pop_front();
+            // CIC2 = running boxcar(d1) followed by block sum over d1.
+            sR_ += mr - boxR_[static_cast<size_t>(boxPos_)];
+            sI_ += mi - boxI_[static_cast<size_t>(boxPos_)];
+            boxR_[static_cast<size_t>(boxPos_)] = mr;
+            boxI_[static_cast<size_t>(boxPos_)] = mi;
+            if (++boxPos_ == d1_) boxPos_ = 0;
+            if (++resync_ >= (1 << 20)) {
+                resync_ = 0;
+                double r = 0, i = 0;
+                for (int k = 0; k < d1_; ++k) {
+                    r += boxR_[static_cast<size_t>(k)];
+                    i += boxI_[static_cast<size_t>(k)];
+                }
+                sR_ = r;
+                sI_ = i;
+            }
+            accR_ += sR_;
+            accI_ += sI_;
+            if (++accN_ < d1_) continue;
+            accN_ = 0;
+            float cr = static_cast<float>(accR_) * norm;
+            float ci = static_cast<float>(accI_) * norm;
+            accR_ = accI_ = 0.0;
+            stage2(cr, ci, sink);
+        }
+    }
 
-        if (st.dibits.size() >= 24 && (anyVoiceSync(st.dibits) || anyDataSync(st.dibits))) {
-            bool voice = anyVoiceSync(st.dibits);
-            st.sync = true;
-            // Collect 132-dibit burst ending at sync center: 54 before + 24 sync + 54 after.
-            if (st.dibits.size() >= 132) {
-                recentBurst.assign(st.dibits.end() - 132, st.dibits.end());
-                if (voice) {
-                    processBurst(st, recentBurst, true);
+private:
+    template <typename Sink>
+    void stage2(float xr, float xi, Sink& sink) {
+        const int taps = static_cast<int>(taps_.size());
+        histR_[static_cast<size_t>(histPos_)] = xr;
+        histR_[static_cast<size_t>(histPos_ + taps)] = xr;
+        histI_[static_cast<size_t>(histPos_)] = xi;
+        histI_[static_cast<size_t>(histPos_ + taps)] = xi;
+        histPos_ = (histPos_ + 1) % taps;
+        if (++decim_ < d2_) return;
+        decim_ = 0;
+        const float* hr = histR_.data() + histPos_;
+        const float* hi = histI_.data() + histPos_;
+        const float* h = taps_.data();
+        float yr = 0.0f, yi = 0.0f;
+        for (int k = 0; k < taps; ++k) {
+            yr += h[k] * hr[k];
+            yi += h[k] * hi[k];
+        }
+        float dot = yr * prevR_ + yi * prevI_;
+        float cross = yi * prevR_ - yr * prevI_;
+        prevR_ = yr;
+        prevI_ = yi;
+        float det = (dot == 0.0f && cross == 0.0f) ? 0.0f : std::atan2(cross, dot);
+        float hz = static_cast<float>(det * r2_ / (2.0 * kPi));
+
+        tNext_ -= 1.0;
+        while (tNext_ <= 0.0) {
+            float frac = static_cast<float>(1.0 + tNext_);
+            sink(prevHz_ + frac * (hz - prevHz_));
+            tNext_ += step48_;
+        }
+        prevHz_ = hz;
+    }
+
+    double fs_ = 0.0, offset_ = 0.0;
+    double phR_ = 1.0, phI_ = 0.0, stepR_ = 1.0, stepI_ = 0.0;
+    int renorm_ = 0;
+    int d1_ = 1;
+    std::vector<float> boxR_, boxI_;
+    int boxPos_ = 0;
+    double sR_ = 0.0, sI_ = 0.0;
+    double accR_ = 0.0, accI_ = 0.0;
+    int accN_ = 0;
+    int resync_ = 0;
+    int d2_ = 1;
+    double r2_ = kDemodRate;
+    std::vector<float> taps_;
+    std::vector<float> histR_, histI_;
+    int histPos_ = 0;
+    int decim_ = 0;
+    float prevR_ = 1.0f, prevI_ = 0.0f;
+    double step48_ = 1.0;
+    double tNext_ = 0.0;
+    float prevHz_ = 0.0f;
+};
+
+// ---------------------------------------------------------------------------
+// Decoder
+// ---------------------------------------------------------------------------
+struct CallRow {
+    int talkgroup = 0;
+    int timeslot = 0;
+    int radioId = 0;
+    int encrypted = 0;
+    int sync = 0;
+    std::vector<float> pcm;
+};
+
+enum class Crypto { Unknown, Clear, Encrypted };
+
+struct SlotState {
+    float mid = 0.0f;
+    float half = 1944.0f;
+
+    bool callActive = false;
+    int64_t lastVoiceRef = -1;
+    int talkgroup = 0;
+    int radioId = 0;
+    bool lcKnown = false;
+    bool lcPrivacy = false;
+    int piSet = 0, piClear = 0;
+    int rawPiSet = 0, rawPiClear = 0;
+    int cc = -1;
+
+    uint8_t emb[128] = {};
+    int embBits = 0;
+
+    std::vector<std::array<uint8_t, 72>> heldFrames;
+    mbe_parms cur{}, prev{}, prevEnh{};
+    float lastSample = 0.0f;
+    std::vector<float> pcm;
+
+    Crypto crypto() const {
+        if (lcKnown && lcPrivacy) return Crypto::Encrypted;
+        if (piSet + piClear > 0) return (piSet > 0 && piSet >= piClear) ? Crypto::Encrypted : Crypto::Clear;
+        if (lcKnown) return Crypto::Clear;
+        if (rawPiSet + rawPiClear >= 2) return rawPiSet > rawPiClear ? Crypto::Encrypted : Crypto::Clear;
+        return Crypto::Unknown;
+    }
+};
+
+struct BurstEvent {
+    int64_t ref;      // sample index of burst dibit 77 (last sync symbol)
+    int slot;
+    int burst;        // -1 data burst, 0 = voice A (sync), 1..5 = voice B..F (predicted)
+    float mid, half;  // levels for sync bursts; predicted bursts use the slot's levels
+};
+
+class DmrDecoder {
+public:
+    std::mutex mu;
+
+    void process(const float* iq, int floats, double fs, double offsetHz) {
+        if (!(fs > 0.0)) return;
+        if (!configured_ || !fe_.matches(fs, offsetHz)) reset(fs, offsetHz);
+        fe_.process(iq, floats / 2, [this](float hz) { onSample(hz); });
+    }
+
+    void collect(std::vector<CallRow>& rows) {
+        int sync = (lastSync_ >= 0 && n_ - lastSync_ < kSyncHang) ? 1 : 0;
+        for (int s = 0; s < 2; ++s) {
+            SlotState& st = slots_[s];
+            if (st.callActive && n_ - st.lastVoiceRef > kCallTimeout) endCall(st);
+            if (!st.callActive && st.pcm.empty()) continue;
+            CallRow row;
+            row.talkgroup = st.talkgroup;
+            row.timeslot = s + 1;
+            row.radioId = st.radioId;
+            row.encrypted = st.crypto() == Crypto::Encrypted ? 1 : 0;
+            row.sync = sync;
+            bool release = st.talkgroup != 0 || !st.callActive || st.pcm.size() >= kMaxHeldPcm;
+            if (release && !st.pcm.empty()) {
+                row.pcm.swap(st.pcm);
+                st.pcm.clear();
+            }
+            rows.push_back(std::move(row));
+        }
+        if (rows.empty()) {
+            CallRow idle;
+            idle.sync = sync;
+            rows.push_back(std::move(idle));
+        }
+    }
+
+private:
+    void reset(double fs, double offsetHz) {
+        fe_.configure(fs, offsetHz);
+        configured_ = true;
+        n_ = 0;
+        lastSync_ = -1;
+        candValid_ = false;
+        holdoff_ = 0;
+        events_.clear();
+        bsRefValid_ = false;
+        bsVote_ = 0;
+        for (auto& s : slots_) s = SlotState();
+        std::memset(ring_, 0, sizeof(ring_));
+        x1_ = x2_ = 0.0f;
+    }
+
+    float at(int64_t idx) const { return ring_[idx & kRingMask]; }
+
+    void onSample(float hz) {
+        // 3-tap smoothing approximates integrate-and-dump around the symbol center.
+        float y = (hz + x1_ + x2_) * (1.0f / 3.0f);
+        x2_ = x1_;
+        x1_ = hz;
+        ring_[n_ & kRingMask] = y;
+        const int64_t c = n_;
+        n_++;
+
+        if (c >= 23 * kSps + 900 && c >= holdoff_) searchSync(c);
+        if (candValid_ && c - cand_.ref > 4) {
+            candValid_ = false;
+            holdoff_ = cand_.ref + 20 * kSps;
+            onSync(cand_.ref, cand_.pattern, cand_.hi, cand_.lo);
+        }
+        if (!events_.empty()) runDueEvents();
+    }
+
+    struct Candidate {
+        int64_t ref;
+        int pattern;
+        float hi, lo, score;
+    };
+
+    void searchSync(int64_t c) {
+        float v[24];
+        float total = 0.0f;
+        for (int j = 0; j < 24; ++j) {
+            v[j] = at(c - static_cast<int64_t>(kSps) * (23 - j));
+            total += v[j];
+        }
+        for (int p = 0; p < kPatternCount; ++p) {
+            const SyncPattern& pat = kPatterns[p];
+            float sumPlus = 0.0f;
+            for (int j = 0; j < 24; ++j) {
+                if (pat.sign[j] > 0) sumPlus += v[j];
+            }
+            float hi = sumPlus / pat.nPlus;
+            float lo = (total - sumPlus) / (24 - pat.nPlus);
+            float d = hi - lo;
+            if (d < 1800.0f || d > 6500.0f) continue;
+            float mid = 0.5f * (hi + lo);
+            float margin = 0.25f * d;
+            int violations = 0;
+            float err = 0.0f;
+            for (int j = 0; j < 24; ++j) {
+                float rel = (v[j] - mid) * pat.sign[j];
+                if (rel < margin) violations++;
+                float e = v[j] - (pat.sign[j] > 0 ? hi : lo);
+                err += e * e;
+            }
+            if (violations > 1) continue;
+            float sigma = std::sqrt(err / 24.0f);
+            if (sigma > 0.2f * d) continue;
+            float score = d / (sigma + 1.0f);
+            if (!candValid_ || score > cand_.score) {
+                cand_ = Candidate{c, p, hi, lo, score};
+                candValid_ = true;
+            }
+        }
+    }
+
+    int sliceDibit(int64_t idx, float mid, float half) const {
+        float v = (at(idx) - mid) / half;
+        if (v >= 2.0f / 3.0f) return 1;
+        if (v >= 0.0f) return 0;
+        if (v >= -2.0f / 3.0f) return 2;
+        return 3;
+    }
+
+    void onSync(int64_t ref, int patternIdx, float hi, float lo) {
+        const SyncPattern& pat = kPatterns[patternIdx];
+        lastSync_ = ref;
+        float mid = 0.5f * (hi + lo);
+        float half = 0.5f * (hi - lo);
+
+        int slot = pat.slot;
+        if (pat.bs) {
+            // CACH (12 dibits) precedes the burst; TACT TC bit = MSB of CACH dibit 2.
+            int64_t cachDibit2 = ref + static_cast<int64_t>(kSps) * (-12 + 2 - kSyncLastDibit);
+            int tc = (sliceDibit(cachDibit2, mid, half) >> 1) & 1;
+            slot = tc;
+            if (bsRefValid_ && ref - bsRef_ < 10LL * kDemodRate) {
+                double k = static_cast<double>(ref - bsRef_) / kHalfSpacing;
+                long kr = std::lround(k);
+                if (std::fabs(k - kr) * kHalfSpacing < 60.0) {
+                    int pred = bsRefSlot_ ^ static_cast<int>(kr & 1);
+                    if (pred == tc) {
+                        bsVote_ = std::min(bsVote_ + 1, 8);
+                        slot = pred;
+                    } else if (--bsVote_ < -3) {
+                        bsVote_ = 0;
+                        slot = tc;
+                    } else {
+                        slot = pred;
+                    }
                 }
             }
+            bsRef_ = ref;
+            bsRefSlot_ = slot;
+            bsRefValid_ = true;
+        }
+
+        SlotState& st = slots_[slot];
+        st.mid = mid;
+        st.half = half;
+
+        events_.erase(std::remove_if(events_.begin(), events_.end(), [&](const BurstEvent& e) {
+                          return e.slot == slot && e.burst > 0 && e.ref > ref - kHalfSpacing;
+                      }),
+                      events_.end());
+        events_.push_back(BurstEvent{ref, slot, pat.voice ? 0 : -1, mid, half});
+        if (pat.voice) {
+            for (int k = 1; k <= 5; ++k) {
+                events_.push_back(BurstEvent{ref + static_cast<int64_t>(kSlotSpacing) * k, slot, k, 0.0f, 0.0f});
+            }
         }
     }
+
+    void runDueEvents() {
+        const int64_t newest = n_ - 1;
+        for (size_t i = 0; i < events_.size();) {
+            if (newest >= events_[i].ref + kBurstAfter) {
+                BurstEvent ev = events_[i];
+                events_.erase(events_.begin() + static_cast<long>(i));
+                decodeBurst(ev);
+            } else {
+                ++i;
+            }
+        }
+    }
+
+    void decodeBurst(const BurstEvent& ev) {
+        SlotState& st = slots_[ev.slot];
+        float mid = ev.burst > 0 ? st.mid : ev.mid;
+        float half = ev.burst > 0 ? st.half : ev.half;
+        if (half < 100.0f) return;
+        uint8_t bits[264];
+        float errSum = 0.0f;
+        for (int k = 0; k < 132; ++k) {
+            int64_t idx = ev.ref + static_cast<int64_t>(kSps) * (k - kSyncLastDibit);
+            int d = sliceDibit(idx, mid, half);
+            bits[2 * k] = static_cast<uint8_t>((d >> 1) & 1);
+            bits[2 * k + 1] = static_cast<uint8_t>(d & 1);
+            static const float kLevel[4] = {1.0f / 3.0f, 1.0f, -1.0f / 3.0f, -1.0f};
+            errSum += std::fabs((at(idx) - mid) / half - kLevel[d]);
+        }
+        // Predicted bursts are scheduled blind; noise after an unkey slices with large error.
+        if (ev.burst > 0 && errSum / 132.0f > kMaxSliceError) return;
+        if (ev.burst < 0) {
+            handleData(st, bits, ev.ref);
+        } else {
+            handleVoice(st, ev.burst, bits, ev.ref);
+        }
+    }
+
+    void startCall(SlotState& st) {
+        st.callActive = true;
+        st.talkgroup = 0;
+        st.radioId = 0;
+        st.lcKnown = false;
+        st.lcPrivacy = false;
+        st.piSet = st.piClear = 0;
+        st.rawPiSet = st.rawPiClear = 0;
+        st.embBits = 0;
+        st.heldFrames.clear();
+        st.lastSample = 0.0f;
+        mbe_initMbeParms(&st.cur, &st.prev, &st.prevEnh);
+    }
+
+    void endCall(SlotState& st) {
+        st.callActive = false;
+        st.heldFrames.clear();
+        st.embBits = 0;
+    }
+
+    void applyLc(SlotState& st, const LinkControl& lc) {
+        st.talkgroup = lc.talkgroup;
+        st.radioId = lc.source;
+        st.lcKnown = true;
+        st.lcPrivacy = lc.privacy;
+    }
+
+    void handleData(SlotState& st, const uint8_t bits[264], int64_t ref) {
+        uint8_t slotType[20];
+        std::memcpy(slotType, bits + 98, 10);
+        std::memcpy(slotType + 10, bits + 156, 10);
+        int dataType = bitsToInt(slotType + 4, 4);
+        LinkControl lc;
+        if (dataType == 1) {
+            if (!decodeFullLcBurst(bits, 0x96, lc)) return;
+            bool sameCall = st.callActive && st.lcKnown && st.talkgroup == lc.talkgroup &&
+                            st.radioId == lc.source && ref - st.lastVoiceRef < kCallTimeout;
+            if (!sameCall) startCall(st);
+            applyLc(st, lc);
+            st.lastVoiceRef = ref;
+        } else if (dataType == 2) {
+            if (!decodeFullLcBurst(bits, 0x99, lc)) return;
+            if (st.callActive) {
+                applyLc(st, lc);
+                flushHeld(st);
+                endCall(st);
+            }
+        }
+    }
+
+    void handleVoice(SlotState& st, int burst, const uint8_t bits[264], int64_t ref) {
+        if (burst == 0) {
+            if (!st.callActive || ref - st.lastVoiceRef > kCallTimeout) startCall(st);
+        } else if (!st.callActive) {
+            return;
+        }
+        st.lastVoiceRef = ref;
+        if (burst > 0) parseEmb(st, burst, bits);
+
+        std::array<std::array<uint8_t, 72>, 3> frames;
+        std::memcpy(frames[0].data(), bits, 72);
+        std::memcpy(frames[1].data(), bits + 72, 36);
+        std::memcpy(frames[1].data() + 36, bits + 156, 36);
+        std::memcpy(frames[2].data(), bits + 192, 72);
+
+        Crypto crypto = st.crypto();
+        if (crypto == Crypto::Encrypted) {
+            st.heldFrames.clear();
+            return;
+        }
+        if (crypto == Crypto::Unknown) {
+            for (auto& f : frames) st.heldFrames.push_back(f);
+            if (st.heldFrames.size() > kMaxHeldFrames) {
+                st.heldFrames.erase(st.heldFrames.begin(),
+                                    st.heldFrames.begin() + static_cast<long>(st.heldFrames.size() - kMaxHeldFrames));
+            }
+            return;
+        }
+        flushHeld(st);
+        for (auto& f : frames) synthesize(st, f.data());
+    }
+
+    void flushHeld(SlotState& st) {
+        if (st.crypto() != Crypto::Clear) {
+            st.heldFrames.clear();
+            return;
+        }
+        for (auto& f : st.heldFrames) synthesize(st, f.data());
+        st.heldFrames.clear();
+    }
+
+    void parseEmb(SlotState& st, int burst, const uint8_t bits[264]) {
+        const uint8_t* e0 = bits + 108;
+        int cc = bitsToInt(e0, 4);
+        int pi = e0[4] & 1;
+        int lcss = bitsToInt(e0 + 5, 2);
+        const uint8_t* frag = bits + 116;
+
+        static const int kExpectedLcss[6] = {-1, 1, 3, 3, 2, -1};
+        int expected = kExpectedLcss[burst];
+        bool valid = expected >= 0 ? (lcss == expected) : (st.cc >= 0 && cc == st.cc);
+
+        if (pi) st.rawPiSet++; else st.rawPiClear++;
+        if (valid) {
+            st.cc = cc;
+            if (pi) st.piSet++; else st.piClear++;
+        }
+
+        if (burst == 1 && lcss == 1) {
+            std::memcpy(st.emb, frag, 32);
+            st.embBits = 32;
+        } else if ((burst == 2 || burst == 3) && lcss == 3 && st.embBits == 32 * (burst - 1)) {
+            std::memcpy(st.emb + st.embBits, frag, 32);
+            st.embBits += 32;
+        } else if (burst == 4 && lcss == 2 && st.embBits == 96) {
+            std::memcpy(st.emb + 96, frag, 32);
+            st.embBits = 0;
+            LinkControl lc;
+            if (decodeEmbeddedLc(st.emb, lc)) applyLc(st, lc);
+        } else if (burst <= 4) {
+            st.embBits = 0;
+        }
+    }
+
+    void synthesize(SlotState& st, const uint8_t* bits72) {
+        char fr[4][24];
+        char ambeD[49];
+        char errStr[64];
+        float out8k[160];
+        int errs = 0, errs2 = 0;
+        deinterleaveAmbe(bits72, fr);
+        mbe_processAmbe3600x2450Framef(out8k, &errs, &errs2, errStr, fr, ambeD,
+                                       &st.cur, &st.prev, &st.prevEnh, 3);
+        st.pcm.reserve(st.pcm.size() + 320);
+        float last = st.lastSample;
+        for (int i = 0; i < 160; ++i) {
+            float s = std::max(-1.0f, std::min(1.0f, out8k[i] * kAmbeGain));
+            st.pcm.push_back(0.5f * (last + s));
+            st.pcm.push_back(s);
+            last = s;
+        }
+        st.lastSample = last;
+        if (st.pcm.size() > kMaxHeldPcm * 2) {
+            st.pcm.erase(st.pcm.begin(), st.pcm.begin() + static_cast<long>(st.pcm.size() - kMaxHeldPcm * 2));
+        }
+    }
+
+    FrontEnd fe_;
+    bool configured_ = false;
+    float ring_[kRingSize] = {};
+    float x1_ = 0.0f, x2_ = 0.0f;
+    int64_t n_ = 0;
+    int64_t lastSync_ = -1;
+    Candidate cand_{};
+    bool candValid_ = false;
+    int64_t holdoff_ = 0;
+    std::vector<BurstEvent> events_;
+    bool bsRefValid_ = false;
+    int64_t bsRef_ = 0;
+    int bsRefSlot_ = 0;
+    int bsVote_ = 0;
+    SlotState slots_[2];
+};
+
+ObjectRegistry<DmrDecoder> gDecoders;
+
+jobjectArray runDecoder(JNIEnv* env, DmrDecoder* dec, jfloatArray iq, double fs, double offsetHz) {
+    std::vector<float> buf;
+    if (iq) {
+        jsize n = env->GetArrayLength(iq);
+        buf.resize(static_cast<size_t>(n));
+        if (n > 0) env->GetFloatArrayRegion(iq, 0, n, buf.data());
+    }
+    std::vector<CallRow> rows;
+    if (dec) {
+        std::lock_guard<std::mutex> lock(dec->mu);
+        dec->process(buf.data(), static_cast<int>(buf.size()), fs, offsetHz);
+        dec->collect(rows);
+    } else {
+        rows.emplace_back();
+    }
+
+    jclass objCls = env->FindClass("java/lang/Object");
+    jobjectArray out = env->NewObjectArray(static_cast<jsize>(1 + rows.size()), objCls, nullptr);
+    std::vector<jint> meta;
+    meta.reserve(rows.size() * 6);
+    for (const auto& r : rows) {
+        meta.push_back(r.talkgroup);
+        meta.push_back(r.timeslot);
+        meta.push_back(r.radioId);
+        meta.push_back(r.encrypted);
+        meta.push_back(r.sync);
+        meta.push_back(static_cast<jint>(r.pcm.size()));
+    }
+    jintArray metaArr = env->NewIntArray(static_cast<jsize>(meta.size()));
+    env->SetIntArrayRegion(metaArr, 0, static_cast<jsize>(meta.size()), meta.data());
+    env->SetObjectArrayElement(out, 0, metaArr);
+    env->DeleteLocalRef(metaArr);
+    for (size_t i = 0; i < rows.size(); ++i) {
+        jfloatArray pcm = env->NewFloatArray(static_cast<jsize>(rows[i].pcm.size()));
+        if (!rows[i].pcm.empty()) {
+            env->SetFloatArrayRegion(pcm, 0, static_cast<jsize>(rows[i].pcm.size()), rows[i].pcm.data());
+        }
+        env->SetObjectArrayElement(out, static_cast<jsize>(1 + i), pcm);
+        env->DeleteLocalRef(pcm);
+    }
+    return out;
 }
 
 }  // namespace
 
 extern "C" JNIEXPORT jobjectArray JNICALL
 Java_us_copix_meshrelay_feeder_digital_DmrDecoder_nativeProcess(
-        JNIEnv* env, jobject, jfloatArray iq, jdouble sampleRate, jdouble offsetHz) {
-    jclass objCls = env->FindClass("java/lang/Object");
-    jobjectArray pack = env->NewObjectArray(2, objCls, nullptr);
+        JNIEnv* env, jobject thiz, jfloatArray iq, jdouble sampleRate, jdouble offsetHz) {
+    return runDecoder(env, gDecoders.get(env, thiz), iq, sampleRate, offsetHz);
+}
 
-    jint meta[6] = {0, 1, 0, 0, 0, 0};
-    jfloatArray pcmArr = env->NewFloatArray(0);
+extern "C" JNIEXPORT jlong JNICALL
+Java_us_copix_meshrelay_feeder_digital_DmrDecoder_nativeCreate(JNIEnv*, jobject) {
+    return reinterpret_cast<jlong>(new DmrDecoder());
+}
 
-    if (iq && sampleRate > 1e3) {
-        jsize n = env->GetArrayLength(iq);
-        std::vector<float> buf(n);
-        env->GetFloatArrayRegion(iq, 0, n, buf.data());
-        std::lock_guard<std::mutex> lock(gMu);
-        feedIq(gState, buf.data(), n, sampleRate, offsetHz);
-        meta[0] = gState.talkgroup;
-        meta[1] = gState.timeslot;
-        meta[2] = gState.radioId;
-        meta[3] = gState.encrypted;
-        meta[4] = gState.sync ? 1 : 0;
-        meta[5] = static_cast<int>(gState.pcm16k.size());
-        if (!gState.encrypted && !gState.pcm16k.empty()) {
-            env->DeleteLocalRef(pcmArr);
-            pcmArr = env->NewFloatArray(static_cast<jsize>(gState.pcm16k.size()));
-            env->SetFloatArrayRegion(pcmArr, 0, static_cast<jsize>(gState.pcm16k.size()),
-                                     gState.pcm16k.data());
-        }
-    }
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_us_copix_meshrelay_feeder_digital_DmrDecoder_nativeProcessHandle(
+        JNIEnv* env, jobject, jlong handle, jfloatArray iq, jdouble sampleRate, jdouble offsetHz) {
+    return runDecoder(env, reinterpret_cast<DmrDecoder*>(handle), iq, sampleRate, offsetHz);
+}
 
-    jintArray metaArr = env->NewIntArray(6);
-    env->SetIntArrayRegion(metaArr, 0, 6, meta);
-    env->SetObjectArrayElement(pack, 0, metaArr);
-    env->SetObjectArrayElement(pack, 1, pcmArr);
-    env->DeleteLocalRef(metaArr);
-    env->DeleteLocalRef(pcmArr);
-    return pack;
+extern "C" JNIEXPORT void JNICALL
+Java_us_copix_meshrelay_feeder_digital_DmrDecoder_nativeDestroy(JNIEnv*, jobject, jlong handle) {
+    delete reinterpret_cast<DmrDecoder*>(handle);
 }
 
 extern "C" JNIEXPORT jintArray JNICALL
 Java_us_copix_meshrelay_feeder_digital_DmrDecoder_nativeScan(
-        JNIEnv* env, jobject, jfloatArray, jdouble) {
+        JNIEnv* env, jobject thiz, jfloatArray iq, jdouble sampleRate) {
+    DmrDecoder* dec = gDecoders.get(env, thiz);
+    std::vector<CallRow> rows;
+    if (dec && iq && sampleRate > 0.0) {
+        jsize n = env->GetArrayLength(iq);
+        std::vector<float> buf(static_cast<size_t>(n));
+        if (n > 0) env->GetFloatArrayRegion(iq, 0, n, buf.data());
+        std::lock_guard<std::mutex> lock(dec->mu);
+        dec->process(buf.data(), static_cast<int>(n), sampleRate, 0.0);
+        dec->collect(rows);
+    }
+    for (const auto& r : rows) {
+        if (r.timeslot > 0) {
+            jint vals[5] = {r.talkgroup, r.timeslot, r.radioId, r.encrypted, 1};
+            jintArray out = env->NewIntArray(5);
+            env->SetIntArrayRegion(out, 0, 5, vals);
+            return out;
+        }
+    }
     return env->NewIntArray(0);
 }

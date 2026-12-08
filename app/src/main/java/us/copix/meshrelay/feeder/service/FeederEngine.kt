@@ -641,32 +641,15 @@ class FeederEngine(private val context: Context) {
             detail = result.detail,
             channelEnergy = result.channelEnergy,
         )
-        for (ch in cfg.channels.filter { it.enabled && it.digital }) {
-            val rt = channelRuntime[ch.id] ?: continue
-                if (result.sync) {
-                rt.lastHeardAt = now
-                rt.toneOpen = true
-                if (rt.quality != "Clear" && rt.quality != "encrypted") rt.quality = "DMR sync"
-            } else if (rt.lastHeardAt == 0L || now - rt.lastHeardAt > 800L) {
-                rt.toneOpen = false
-                if (rt.quality == "DMR sync") rt.quality = "—"
-            }
-        }
+        val activeDigitalIds = mutableSetOf<String>()
         for (call in result.calls) {
             val route = cfg.digital.routes.find { it.talkgroup == call.talkgroup } ?: continue
             val rt = channelRuntime[route.channelId] ?: continue
+            activeDigitalIds += route.channelId
             digitalStatus = digitalStatus.copy(
                 lastTalkgroup = call.talkgroup,
                 lastChannelId = route.channelId,
             )
-            // Only the routed talkgroup channel opens; siblings stay quiet.
-            for (other in cfg.channels.filter { it.enabled && it.digital && it.id != route.channelId }) {
-                channelRuntime[other.id]?.let { o ->
-                    if (o.toneOpen && (o.lastHeardAt == 0L || now - o.lastHeardAt > 400L)) {
-                        o.toneOpen = false
-                    }
-                }
-            }
             rt.toneOpen = true
             rt.lastHeardAt = now
             if (call.encrypted || call.pcm.isEmpty()) {
@@ -681,6 +664,18 @@ class FeederEngine(private val context: Context) {
             sendToChannel(route.channelId, opus)
             rt.lastSentAt = now
             rt.lastAudioAt = now
+        }
+        // Only the routed talkgroup channel opens; bare sync does not light siblings.
+        for (ch in cfg.channels.filter { it.enabled && it.digital }) {
+            val rt = channelRuntime[ch.id] ?: continue
+            if (ch.id in activeDigitalIds) continue
+            if (rt.lastHeardAt == 0L || now - rt.lastHeardAt > 800L) {
+                rt.toneOpen = false
+                if (rt.quality == "DMR sync" || rt.quality == "encrypted") rt.quality = "—"
+            } else if (result.sync && activeDigitalIds.isEmpty()) {
+                // Sync heard but TG not decoded yet — mark presence without opening both feeds.
+                rt.quality = "DMR sync"
+            }
         }
     }
 
