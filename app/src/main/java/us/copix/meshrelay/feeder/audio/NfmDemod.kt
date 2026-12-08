@@ -56,7 +56,9 @@ class NfmDemod(
                 val det = atan2(prevI * q2 - prevQ * i2, prevI * i2 + prevQ * q2)
                 prevI = i2
                 prevQ = q2
-                out.addLast((det / PI).toFloat().coerceIn(-1f, 1f))
+                // det is radians over one audio sample. Scale ±5 kHz deviation to ±1.
+                val deviationHz = det * audioRate / (2.0 * PI)
+                out.addLast((deviationHz / 5000.0).toFloat().coerceIn(-1f, 1f))
             }
         }
         return out.toFloatArray()

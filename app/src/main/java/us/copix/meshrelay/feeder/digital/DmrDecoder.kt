@@ -16,6 +16,7 @@ data class DmrScanResult(
     val calls: List<DmrCall> = emptyList(),
     val channelEnergy: Double = 0.0,
     val detail: String = "",
+    val sync: Boolean = false,
 )
 
 /**
@@ -25,6 +26,8 @@ data class DmrScanResult(
  * report energy honestly so Live does not invent talkgroups. Real TG decode comes later.
  */
 class DmrDecoder {
+    private val sync = DmrSync()
+
     fun scanAtOffset(
         iq: FloatArray,
         sampleRate: Double,
@@ -34,55 +37,98 @@ class DmrDecoder {
         if (iq.size < 1024) {
             return DmrScanResult(detail = "DMR stub · waiting for IQ")
         }
-        val energy = channelEnergy(iq, sampleRate, offsetHz)
-        // Keep a very light native probe for bring-up, but do not invent talkgroup traffic.
-        val hits = try {
-            nativeScan(iq, sampleRate)
-        } catch (_: UnsatisfiedLinkError) {
-            IntArray(0)
+        val heard = sync.feed(iq, sampleRate, offsetHz)
+        val detail = if (heard) {
+            "DMR sync heard. Voice audio is not decoded (AMBE)."
+        } else {
+            "DMR idle. The bar lights when a radio transmits. Voice audio is not decoded (AMBE)."
         }
-        val detail = when {
-            energy < 0.02 -> "DMR · quiet on channel"
-            hits.isNotEmpty() -> "DMR stub · RF energy seen (no TG decode yet)"
-            else -> "DMR stub · energy ${"%.3f".format(energy)} (no TG decode yet)"
-        }
-        return DmrScanResult(calls = emptyList(), channelEnergy = energy, detail = detail)
+        return DmrScanResult(calls = emptyList(), channelEnergy = if (heard) 1.0 else 0.0, detail = detail, sync = heard)
     }
 
-    private fun channelEnergy(iq: FloatArray, sampleRate: Double, offsetHz: Double): Double {
-        var phase = 0.0
-        var e = 0.0
-        var n = 0
-        var prevI = 0.0
-        var prevQ = 0.0
+}
+
+/**
+ * Conventional DMR 4FSK sync detector. Finds the voice sync words so the
+ * channel bar lights on a real transmission. AMBE voice payload is not decoded.
+ */
+internal class DmrSync {
+    private var lo = 0.0
+    private var acc = 0.0
+    private var prevI = 0.0
+    private var prevQ = 0.0
+    private var bucket = 0.0
+    private var bucketN = 0
+    private val dibits = ArrayDeque<Int>()
+
+    fun feed(iq: FloatArray, sampleRate: Double, offsetHz: Double): Boolean {
+        val step = 2.0 * kotlin.math.PI * offsetHz / sampleRate
+        val decim = (sampleRate / SYMBOL_HZ / 10.0).coerceAtLeast(1.0)
+        var hit = false
         var i = 0
         while (i + 1 < iq.size) {
             val si = iq[i].toDouble()
             val sq = iq[i + 1].toDouble()
             i += 2
-            val loI = cos(phase)
-            val loQ = sin(phase)
-            phase += 2.0 * Math.PI * offsetHz / sampleRate
+            val loI = cos(lo)
+            val loQ = sin(lo)
+            lo += step
+            if (lo > 2 * kotlin.math.PI) lo -= 2 * kotlin.math.PI
             val bi = si * loI + sq * loQ
             val bq = sq * loI - si * loQ
-            // Cheap FM magnitude proxy after mix.
             val det = atan2(prevI * bq - prevQ * bi, prevI * bi + prevQ * bq)
             prevI = bi
             prevQ = bq
-            e += kotlin.math.abs(det)
-            n++
+            val hz = det * sampleRate / (2.0 * kotlin.math.PI)
+            acc += 1.0
+            if (acc < decim) continue
+            acc -= decim
+            bucket += hz
+            bucketN++
+            if (bucketN >= 10) {
+                val sym = quantize(bucket / bucketN)
+                bucket = 0.0
+                bucketN = 0
+                dibits.addLast(sym)
+                while (dibits.size > 24) dibits.removeFirst()
+                if (dibits.size == 24 && matchesSync()) hit = true
+            }
         }
-        return if (n == 0) 0.0 else e / n
+        return hit
     }
 
-    private external fun nativeScan(iq: FloatArray, sampleRate: Double): IntArray
+    private fun matchesSync(): Boolean {
+        for (pattern in PATTERNS) {
+            var score = 0
+            var inv = 0
+            for (n in 0 until 24) {
+                val got = dibits.elementAt(n)
+                if (got == pattern[n]) score++
+                if ((3 - got) == pattern[n]) inv++
+            }
+            if (score >= 18 || inv >= 18) return true
+        }
+        return false
+    }
+
+    private fun quantize(hz: Double): Int = when {
+        hz >= 1296.0 -> 1
+        hz >= 0.0 -> 0
+        hz >= -1296.0 -> 2
+        else -> 3
+    }
 
     companion object {
-        init {
-            try {
-                System.loadLibrary("meshrelay_native")
-            } catch (_: UnsatisfiedLinkError) {
-            }
+        private const val SYMBOL_HZ = 4800.0
+        private val PATTERNS = arrayOf(
+            dibits(0x755FD7DF75F7L),
+            dibits(0xD5D7F77FD757L),
+            dibits(0xDFF57D75DF5DL),
+            dibits(0x7F7D5DD57DFDL),
+        )
+
+        private fun dibits(pattern: Long): IntArray = IntArray(24) { i ->
+            ((pattern shr ((23 - i) * 2)) and 3L).toInt()
         }
     }
 }

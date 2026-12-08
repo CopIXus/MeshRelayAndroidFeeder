@@ -30,7 +30,7 @@
     <string name="update_later">Later</string>
     <string name="update_release_notes">Notes</string>
     <string name="update_permission_title">Allow installs</string>
-    <string name="update_permission_body">Android needs permission for this app to install updates from GitHub.</string>
+    <string name="update_permission_body">Android needs permission for this app to install updates. If Atlas owns the phone, that prompt is not enough: upload the APK in Atlas under Apps, Local apps, and set Required apps to Always the newest build.</string>
     <string name="update_permission_allow">Allow</string>
     <string name="update_downloading_title">Downloading %1$s</string>
     <string name="update_downloading">Downloading APK…</string>

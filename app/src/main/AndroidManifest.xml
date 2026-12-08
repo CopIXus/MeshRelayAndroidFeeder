@@ -86,6 +86,10 @@
         </receiver>
 
         <receiver
+            android:name=".update.UpdateInstallReceiver"
+            android:exported="false" />
+
+        <receiver
             android:name=".atlas.ManagedConfigReceiver"
             android:exported="true">
             <intent-filter>

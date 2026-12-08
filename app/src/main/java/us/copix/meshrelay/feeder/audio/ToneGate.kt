@@ -104,11 +104,12 @@ class CtcssDetector(private val targetHz: Double, private val sampleRate: Int) {
             n++
         }
         val mag = sqrt(i * i + q * q)
-        // Higher threshold + relative to broadband energy to cut false opens on noise/IQ fallback.
         var e = 0.0
         for (s in samples) e += abs(s)
         e /= samples.size.coerceAtLeast(1)
-        return mag > 0.035 && mag > e * 0.35
+        // CTCSS deviation is about a tenth of voice. A 500 Hz tone is ~0.1 full scale,
+        // so the correlator settles near 0.05. Do not compare that to one tiny chunk.
+        return mag > 0.02 && (samples.size < 32 || mag > e * 0.15)
     }
 }
 

@@ -401,7 +401,9 @@ class FeederEngine(private val context: Context) {
             return "This frequency is outside the stick's bandwidth. Split the list across two SDRs or use a wider Airspy rate."
         }
         if (ch.digital) {
-            return "DMR is not decoded in this app yet. Elizabethton police and fire stay quiet until a real vocoder is added."
+            val heard = channelRuntime[ch.id]?.lastHeardAt ?: 0L
+            if (heard > 0L && System.currentTimeMillis() - heard < 3000L) return ""
+            return "DMR voice cannot be played (AMBE). The bar lights green when a DMR sync word is heard."
         }
         val session = sessions.entries.firstOrNull { it.key.contains("|${ch.id}|") }?.value
         if (session != null && !session.online()) {
@@ -634,14 +636,20 @@ class FeederEngine(private val context: Context) {
         val result = dmr.scanAtOffset(iq, sampleRate, offsetHz, routes)
         digitalStatus = digitalStatus.copy(
             enabled = true,
-            receiving = result.channelEnergy >= 0.02,
+            receiving = result.sync,
             detail = result.detail,
             channelEnergy = result.channelEnergy,
         )
-        // No fake talkgroup audio until a real DMR vocoder is linked.
         for (ch in cfg.channels.filter { it.enabled && it.digital }) {
             val rt = channelRuntime[ch.id] ?: continue
-            rt.quality = if (result.channelEnergy >= 0.02) "No TG decode" else "—"
+            if (result.sync) {
+                rt.lastHeardAt = now
+                rt.toneOpen = true
+                rt.quality = "DMR sync"
+            } else if (rt.lastHeardAt == 0L || now - rt.lastHeardAt > 800L) {
+                rt.toneOpen = false
+                if (rt.quality == "DMR sync") rt.quality = "—"
+            }
         }
         for (call in result.calls) {
             val route = cfg.digital.routes.find { it.talkgroup == call.talkgroup } ?: continue
