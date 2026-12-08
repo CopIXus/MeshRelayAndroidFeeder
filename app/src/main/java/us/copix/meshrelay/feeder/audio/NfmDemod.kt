@@ -7,8 +7,8 @@ import kotlin.math.exp
 import kotlin.math.sin
 
 /**
- * Complex FM demodulator for one NFM channel extracted from an IQ stream.
- * Input IQ is interleaved float I,Q at [sampleRate]. Output is mono PCM at [audioRate].
+ * Host/unit-test fallback FM demodulator. Production audio uses the NDK FFT
+ * channelizer in [FftChannelizer]; this one-pole path remains only when JNI is absent.
  */
 class NfmDemod(
     private val sampleRate: Double,
@@ -24,7 +24,6 @@ class NfmDemod(
     private var prevQ = 0.0
     private var audioAcc = 0.0
     private val decim = (sampleRate / audioRate).coerceAtLeast(1.0)
-    /** Two one-pole stages, ~8 kHz, so a neighbor a megahertz away cannot open this channel. */
     private val alpha = (1.0 - exp(-2.0 * PI * 8000.0 / sampleRate)).coerceIn(1e-6, 0.5)
     private val loStep = 2.0 * PI * channelOffsetHz / sampleRate
     private val out = ArrayDeque<Float>()
@@ -56,24 +55,10 @@ class NfmDemod(
                 val det = atan2(prevI * q2 - prevQ * i2, prevI * i2 + prevQ * q2)
                 prevI = i2
                 prevQ = q2
-                // det is radians over one audio sample. Scale ±5 kHz deviation to ±1.
                 val deviationHz = det * audioRate / (2.0 * PI)
                 out.addLast((deviationHz / 5000.0).toFloat().coerceIn(-1f, 1f))
             }
         }
         return out.toFloatArray()
     }
-}
-
-class MultiChannelNfm(
-    sampleRate: Double,
-    audioRate: Int,
-    channelOffsetsHz: Map<String, Double>,
-) {
-    private val demods = channelOffsetsHz.mapValues { (_, off) ->
-        NfmDemod(sampleRate, audioRate, off)
-    }
-
-    fun process(iq: FloatArray): Map<String, FloatArray> =
-        demods.mapValues { (_, d) -> d.processIq(iq) }
 }

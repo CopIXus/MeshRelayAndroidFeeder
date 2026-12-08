@@ -3,23 +3,50 @@ package us.copix.meshrelay.feeder.audio
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.PI
+import kotlin.math.sin
 
 class ToneGateTest {
     @Test
     fun hangKeepsGateOpenBriefly() {
         val g = ToneGate("none", 0.0, "", 16000, 0, 200)
-        val loud = FloatArray(320) { 0.2f }
-        val quiet = FloatArray(320) { 0.0f }
+        val loud = FloatArray(800) { 0.2f } // one 50 ms RMS block
+        val quiet = FloatArray(800) { 0.0f }
         val t0 = 1_000L
-        // Hysteresis: need a short present streak before opening.
+        // Linux carrier squelch: needHits=2 on 50 ms blocks.
         assertFalse(g.process(loud, t0).open)
-        assertFalse(g.process(loud, t0 + 10).open)
-        val open = g.process(loud, t0 + 20)
-        assertTrue(open.open)
-        val duringHang = g.process(quiet, t0 + 50)
-        assertTrue(duringHang.open)
+        assertTrue(g.process(loud, t0 + 10).open)
+        // Hang keeps the gate open while the detector is still falling.
+        assertTrue(g.process(quiet, t0 + 50).open)
+        // needMiss=3 quiet blocks to close carrier, then hang (200 ms) must expire.
+        g.process(quiet, t0 + 60)
+        g.process(quiet, t0 + 70)
+        assertTrue(g.process(quiet, t0 + 80).open) // still in hang after detector closed
         val afterHang = g.process(quiet, t0 + 500)
         assertFalse(afterHang.open)
         assertTrue(afterHang.endTalk)
+    }
+
+    @Test
+    fun goertzelOpensOnCtcssTone() {
+        val rate = 16000
+        val hz = 100.0
+        val det = CtcssDetector(hz, rate)
+        val block = rate * 2 / 5
+        val tone = FloatArray(block * 2) { i ->
+            (0.1 * sin(2.0 * PI * hz * i / rate)).toFloat()
+        }
+        assertTrue(det.process(tone))
+    }
+
+    @Test
+    fun goertzelIgnoresNeighborTone() {
+        val rate = 16000
+        val det = CtcssDetector(100.0, rate)
+        val block = rate * 2 / 5
+        val neighbor = FloatArray(block * 3) { i ->
+            (0.1 * sin(2.0 * PI * 146.2 * i / rate)).toFloat()
+        }
+        assertFalse(det.process(neighbor))
     }
 }

@@ -1,8 +1,99 @@
 package us.copix.meshrelay.feeder.digital
 
-import kotlin.math.atan2
-import kotlin.math.cos
-import kotlin.math.sin
+/**
+ * Conventional DMR over wideband IQ: NDK 4FSK + sync/BPTC/EMB front end calling mbelib
+ * for clear AMBE+2 voice. Encrypted bursts stay silent and labeled encrypted.
+ */
+class DmrDecoder {
+    fun scanAtOffset(
+        iq: FloatArray,
+        sampleRate: Double,
+        offsetHz: Double,
+        routes: List<Pair<String, String>>,
+    ): DmrScanResult {
+        if (iq.size < 1024) {
+            return DmrScanResult(detail = "DMR · waiting for IQ")
+        }
+        return try {
+            val pack = nativeProcess(iq, sampleRate, offsetHz) ?: return idle("DMR idle")
+            if (pack.size < 2) return idle("DMR idle")
+            val meta = pack[0] as? IntArray ?: return idle("DMR idle")
+            @Suppress("UNCHECKED_CAST")
+            val pcm = pack[1] as? FloatArray ?: FloatArray(0)
+            val talkgroup = meta.getOrElse(0) { 0 }
+            val timeslot = meta.getOrElse(1) { 1 }
+            val radioId = meta.getOrElse(2) { 0 }
+            val encrypted = meta.getOrElse(3) { 0 } != 0
+            val sync = meta.getOrElse(4) { 0 } != 0
+            if (!sync && talkgroup == 0 && pcm.isEmpty()) {
+                return idle("DMR idle. The bar lights when a radio transmits.")
+            }
+            val tgStr = talkgroup.toString()
+            val routed = routes.any { it.first == tgStr || it.first == talkgroup.toString() }
+            val calls = when {
+                encrypted -> listOf(
+                    DmrCall(
+                        talkgroup = tgStr,
+                        timeslot = timeslot,
+                        radioId = radioId.toString(),
+                        encrypted = true,
+                        pcm = FloatArray(0),
+                    )
+                )
+                pcm.isNotEmpty() && talkgroup > 0 -> listOf(
+                    DmrCall(
+                        talkgroup = tgStr,
+                        timeslot = timeslot,
+                        radioId = radioId.toString(),
+                        encrypted = false,
+                        pcm = pcm,
+                    )
+                )
+                else -> emptyList()
+            }
+            val detail = when {
+                encrypted -> "DMR TG$tgStr encrypted · voice held"
+                pcm.isNotEmpty() -> "DMR TG$tgStr clear · mbelib voice"
+                sync -> "DMR sync · assembling voice"
+                else -> "DMR idle"
+            }
+            DmrScanResult(
+                calls = calls,
+                channelEnergy = if (sync || pcm.isNotEmpty()) 1.0 else 0.0,
+                detail = detail + if (!routed && talkgroup > 0) " (unrouted TG)" else "",
+                sync = sync || pcm.isNotEmpty() || encrypted,
+            )
+        } catch (_: UnsatisfiedLinkError) {
+            // Host tests: sync-only Kotlin fallback
+            val heard = fallbackSync.feed(iq, sampleRate, offsetHz)
+            DmrScanResult(
+                calls = emptyList(),
+                channelEnergy = if (heard) 1.0 else 0.0,
+                detail = if (heard) "DMR sync (host fallback, no mbelib)" else "DMR idle",
+                sync = heard,
+            )
+        }
+    }
+
+    private fun idle(detail: String) = DmrScanResult(detail = detail)
+
+    private external fun nativeProcess(
+        iq: FloatArray,
+        sampleRate: Double,
+        offsetHz: Double,
+    ): Array<Any>?
+
+    companion object {
+        private val fallbackSync = DmrSync()
+
+        init {
+            try {
+                System.loadLibrary("meshrelay_native")
+            } catch (_: UnsatisfiedLinkError) {
+            }
+        }
+    }
+}
 
 data class DmrCall(
     val talkgroup: String,
@@ -19,39 +110,7 @@ data class DmrScanResult(
     val sync: Boolean = false,
 )
 
-/**
- * Conventional DMR helper over wideband IQ.
- *
- * Current native path is a stub (no AMBE/JMBE). We mix to the digital channel offset and
- * report energy honestly so Live does not invent talkgroups. Real TG decode comes later.
- */
-class DmrDecoder {
-    private val sync = DmrSync()
-
-    fun scanAtOffset(
-        iq: FloatArray,
-        sampleRate: Double,
-        offsetHz: Double,
-        routes: List<Pair<String, String>>, // talkgroup to channelId unused until decoder lands
-    ): DmrScanResult {
-        if (iq.size < 1024) {
-            return DmrScanResult(detail = "DMR stub · waiting for IQ")
-        }
-        val heard = sync.feed(iq, sampleRate, offsetHz)
-        val detail = if (heard) {
-            "DMR sync heard. Voice audio is not decoded (AMBE)."
-        } else {
-            "DMR idle. The bar lights when a radio transmits. Voice audio is not decoded (AMBE)."
-        }
-        return DmrScanResult(calls = emptyList(), channelEnergy = if (heard) 1.0 else 0.0, detail = detail, sync = heard)
-    }
-
-}
-
-/**
- * Conventional DMR 4FSK sync detector. Finds the voice sync words so the
- * channel bar lights on a real transmission. AMBE voice payload is not decoded.
- */
+/** Host-only sync detector when JNI is unavailable. */
 internal class DmrSync {
     private var lo = 0.0
     private var acc = 0.0
@@ -70,13 +129,13 @@ internal class DmrSync {
             val si = iq[i].toDouble()
             val sq = iq[i + 1].toDouble()
             i += 2
-            val loI = cos(lo)
-            val loQ = sin(lo)
+            val loI = kotlin.math.cos(lo)
+            val loQ = kotlin.math.sin(lo)
             lo += step
             if (lo > 2 * kotlin.math.PI) lo -= 2 * kotlin.math.PI
             val bi = si * loI + sq * loQ
             val bq = sq * loI - si * loQ
-            val det = atan2(prevI * bq - prevQ * bi, prevI * bi + prevQ * bq)
+            val det = kotlin.math.atan2(prevI * bq - prevQ * bi, prevI * bi + prevQ * bq)
             prevI = bi
             prevQ = bq
             val hz = det * sampleRate / (2.0 * kotlin.math.PI)

@@ -1,0 +1,86 @@
+package us.copix.meshrelay.feeder.audio
+
+/**
+ * NDK FFT channelizer: one shared FFT of the Airspy IQ stream, FM discriminate
+ * only the bins for each analog channel, low-pass ~8 kHz, resample to 16 kHz.
+ * Replaces the per-channel one-pole path previously in [NfmDemod].
+ */
+class FftChannelizer(
+    private val sampleRate: Double,
+    private val audioRate: Int,
+    channelOffsetsHz: Map<String, Double>,
+) {
+    private val channelIds: List<String> = channelOffsetsHz.keys.toList()
+    private var handle: Long = 0L
+
+    init {
+        handle = nativeCreate(sampleRate, audioRate, channelIds.size)
+        channelIds.forEachIndexed { idx, id ->
+            nativeSetChannel(handle, idx, channelOffsetsHz[id] ?: 0.0)
+        }
+    }
+
+    fun process(iq: FloatArray): Map<String, FloatArray> {
+        if (handle == 0L || channelIds.isEmpty()) return emptyMap()
+        val arrays = nativeProcess(handle, iq) ?: return emptyMap()
+        val out = LinkedHashMap<String, FloatArray>(channelIds.size)
+        for (i in channelIds.indices) {
+            val pcm = if (i < arrays.size) arrays[i] else FloatArray(0)
+            out[channelIds[i]] = pcm
+        }
+        return out
+    }
+
+    fun close() {
+        if (handle != 0L) {
+            nativeDestroy(handle)
+            handle = 0L
+        }
+    }
+
+    protected fun finalize() {
+        close()
+    }
+
+    private external fun nativeCreate(sampleRate: Double, audioRate: Int, maxChannels: Int): Long
+    private external fun nativeDestroy(handle: Long)
+    private external fun nativeSetChannel(handle: Long, index: Int, offsetHz: Double)
+    private external fun nativeProcess(handle: Long, iq: FloatArray): Array<FloatArray>?
+
+    companion object {
+        init {
+            try {
+                System.loadLibrary("meshrelay_native")
+            } catch (_: UnsatisfiedLinkError) {
+            }
+        }
+    }
+}
+
+/**
+ * Fallback multi-channel NFM used only when the native library failed to load.
+ * Production path is [FftChannelizer].
+ */
+class MultiChannelNfm(
+    sampleRate: Double,
+    audioRate: Int,
+    channelOffsetsHz: Map<String, Double>,
+) {
+    private val native: FftChannelizer? = try {
+        FftChannelizer(sampleRate, audioRate, channelOffsetsHz)
+    } catch (_: Throwable) {
+        null
+    }
+    private val demods = if (native == null) {
+        channelOffsetsHz.mapValues { (_, off) -> NfmDemod(sampleRate, audioRate, off) }
+    } else emptyMap()
+
+    fun process(iq: FloatArray): Map<String, FloatArray> {
+        native?.let { return it.process(iq) }
+        return demods.mapValues { (_, d) -> d.processIq(iq) }
+    }
+
+    fun close() {
+        native?.close()
+    }
+}

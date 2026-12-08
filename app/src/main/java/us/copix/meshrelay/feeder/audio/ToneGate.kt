@@ -3,7 +3,7 @@ package us.copix.meshrelay.feeder.audio
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
-import kotlin.math.sin
+import kotlin.math.max
 import kotlin.math.sqrt
 
 data class GateResult(
@@ -12,6 +12,10 @@ data class GateResult(
     val endTalk: Boolean = false,
 )
 
+/**
+ * Tone gate matching the Linux feeder: Goertzel CTCSS (~400 ms blocks, thresh 0.17 / hyst 0.11),
+ * Golay DCS correlation, or carrier RMS squelch for tone_type none.
+ */
 class ToneGate(
     private val toneType: String,
     private val toneHz: Double,
@@ -22,30 +26,16 @@ class ToneGate(
 ) {
     private var open = false
     private var hangUntil = 0L
-    private var presentStreak = 0
-    private var absentStreak = 0
-    private val openNeed = 3
-    private val closeNeed = 2
     private val prerollSamples = (sampleRate * prerollMs / 1000).coerceAtLeast(0)
     private val buf = ArrayDeque<Float>()
-    private val ctcss = if (toneType == "ctcss" && toneHz > 0) CtcssDetector(toneHz, sampleRate) else null
-    private val dcs = if (toneType == "dcs" && dcsCode.isNotBlank()) DcsDetector(dcsCode, sampleRate) else null
+    private val detector: Detector = when {
+        toneType.equals("ctcss", ignoreCase = true) && toneHz > 0 -> CtcssDetector(toneHz, sampleRate)
+        toneType.equals("dcs", ignoreCase = true) && dcsCode.isNotBlank() -> DcsDetector(dcsCode, sampleRate)
+        else -> CarrierSquelch(sampleRate)
+    }
 
     fun process(samples: FloatArray, nowMs: Long = System.currentTimeMillis()): GateResult {
-        val tone = when {
-            toneType == "none" || toneType.isBlank() -> energyOpen(samples)
-            ctcss != null -> ctcss.present(samples)
-            dcs != null -> dcs.present(samples)
-            else -> energyOpen(samples)
-        }
-
-        if (tone) {
-            presentStreak++
-            absentStreak = 0
-        } else {
-            absentStreak++
-            presentStreak = 0
-        }
+        val tone = detector.process(samples)
 
         if (prerollSamples > 0) {
             samples.forEach { buf.addLast(it) }
@@ -53,7 +43,7 @@ class ToneGate(
         }
 
         val wasOpen = open
-        if (presentStreak >= openNeed) {
+        if (tone) {
             hangUntil = nowMs + hangMs
             if (!open) {
                 open = true
@@ -67,82 +57,172 @@ class ToneGate(
             return GateResult(open = true, transmit = samples.copyOf())
         }
 
-        if (open && nowMs < hangUntil && absentStreak < closeNeed * 4) {
+        if (open && nowMs < hangUntil) {
             return GateResult(open = true, transmit = samples.copyOf())
         }
 
-        val end = wasOpen && open && absentStreak >= closeNeed
-        if (end || (!tone && nowMs >= hangUntil)) {
-            open = false
-            return GateResult(open = false, endTalk = wasOpen)
-        }
-        return GateResult(open = open, transmit = if (open) samples.copyOf() else FloatArray(0))
+        val end = wasOpen && open
+        open = false
+        return GateResult(open = false, endTalk = end)
     }
 
     fun isOpen(): Boolean = open
-
-    private fun energyOpen(samples: FloatArray): Boolean {
-        var e = 0.0
-        for (s in samples) e += abs(s)
-        return e / samples.size.coerceAtLeast(1) > 0.04
-    }
 }
 
-class CtcssDetector(private val targetHz: Double, private val sampleRate: Int) {
-    private var i = 0.0
-    private var q = 0.0
+private interface Detector {
+    fun process(samples: FloatArray): Boolean
+}
+
+/** Linux CTCSS Goertzel block detector (internal/audio/ctcss.go). */
+class CtcssDetector(toneHz: Double, sampleRate: Int) : Detector {
+    private val coeff = 2.0 * cos(2.0 * PI * toneHz / sampleRate)
+    private val thresh = 0.17
+    private val hyst = 0.11
+    private val needHits = 2
+    private val needMiss = 2
+    private val block = max(320, sampleRate * 2 / 5) // ~400 ms
+    private var open = false
+    private var hits = 0
+    private var misses = 0
     private var n = 0
-    private val alpha = 0.002
+    private var s1 = 0.0
+    private var s2 = 0.0
+    private var total = 0.0
 
-    fun present(samples: FloatArray): Boolean {
-        val w = 2.0 * PI * targetHz / sampleRate
-        for (s in samples) {
-            val c = cos(w * n)
-            val sn = sin(w * n)
-            i = (1 - alpha) * i + alpha * s * c
-            q = (1 - alpha) * q + alpha * s * sn
+    override fun process(samples: FloatArray): Boolean {
+        for (x0 in samples) {
+            val x = x0.toDouble()
+            val s0 = x + coeff * s1 - s2
+            s2 = s1
+            s1 = s0
+            total += x * x
             n++
-        }
-        val mag = sqrt(i * i + q * q)
-        var e = 0.0
-        for (s in samples) e += abs(s)
-        e /= samples.size.coerceAtLeast(1)
-        // CTCSS deviation is about a tenth of voice. A 500 Hz tone is ~0.1 full scale,
-        // so the correlator settles near 0.05. Do not compare that to one tiny chunk.
-        return mag > 0.02 && (samples.size < 32 || mag > e * 0.15)
-    }
-}
-
-class DcsDetector(code: String, private val sampleRate: Int) {
-    private val want = code.filter { it.isDigit() }.padStart(3, '0')
-    private val bits = ArrayDeque<Int>()
-    private var phase = 0.0
-    private val bitSamples = (sampleRate / 134.4).toInt().coerceAtLeast(8)
-
-    fun present(samples: FloatArray): Boolean {
-        // Lightweight presence: require a stable low-frequency component near DCS mark/space,
-        // not a full Golay decode. Still stricter than raw energy.
-        var lo = 0.0
-        var hi = 0.0
-        var n = 0
-        val wLo = 2.0 * PI * 100.0 / sampleRate
-        val wHi = 2.0 * PI * 200.0 / sampleRate
-        for (s in samples) {
-            lo += abs(s * cos(wLo * n))
-            hi += abs(s * cos(wHi * n))
-            n++
-            phase += 1.0
-            if (phase >= bitSamples) {
-                bits.addLast(if (lo > hi) 1 else 0)
-                while (bits.size > 23) bits.removeFirst()
-                phase = 0.0
-                lo = 0.0
-                hi = 0.0
+            if (n >= block) {
+                val mag2 = s1 * s1 + s2 * s2 - coeff * s1 * s2
+                val rms = sqrt(total / n)
+                val rel = if (rms > 1e-4) sqrt(max(mag2, 0.0)) / (n * rms) else 0.0
+                val limit = if (open) hyst else thresh
+                if (rel >= limit) {
+                    hits++
+                    misses = 0
+                    if (hits >= needHits) open = true
+                } else {
+                    misses++
+                    hits = 0
+                    if (misses >= needMiss) open = false
+                }
+                n = 0
+                s1 = 0.0
+                s2 = 0.0
+                total = 0.0
             }
         }
-        if (bits.size < 12) return false
-        // Accept only when bit stream is not nearly all 0 or all 1 (noise).
-        val ones = bits.count { it == 1 }
-        return ones in (bits.size / 4)..(bits.size * 3 / 4) && want.isNotBlank()
+        return open
+    }
+}
+
+/** Linux DCS Golay correlator (internal/audio/dcs.go). */
+class DcsDetector(code: String, sampleRate: Int) : Detector {
+    private val bits: DoubleArray
+    private val samplesPerBit = sampleRate / 134.4
+    private val thresh = 0.35
+    private val window: DoubleArray
+    private var winPos = 0
+    private var open = false
+
+    init {
+        val raw = code.filter { it.isDigit() }.ifBlank { "000" }
+        val n = raw.toInt(8)
+        val word = golay23Encode(dcsDataWord(n and 0x1FF))
+        bits = DoubleArray(23) { i -> if ((word shr i) and 1 == 1) 1.0 else -1.0 }
+        var win = (samplesPerBit * 23 * 2).toInt()
+        if (win < 256) win = 256
+        window = DoubleArray(win)
+    }
+
+    override fun process(samples: FloatArray): Boolean {
+        for (s in samples) {
+            window[winPos] = s.toDouble()
+            winPos = (winPos + 1) % window.size
+        }
+        var best = 0.0
+        for (pol in 0 until 2) {
+            val sign = if (pol == 0) 1.0 else -1.0
+            var offset = 0.0
+            while (offset < samplesPerBit) {
+                var sum = 0.0
+                var count = 0.0
+                for (bit in 0 until 23 * 2) {
+                    var idx = ((winPos + offset + bit * samplesPerBit).toInt()) % window.size
+                    if (idx < 0) idx += window.size
+                    sum += window[idx] * bits[bit % 23] * sign
+                    count++
+                }
+                if (count > 0) {
+                    val c = abs(sum / count)
+                    if (c > best) best = c
+                }
+                offset += samplesPerBit / 4
+            }
+        }
+        var energy = 0.0
+        for (x in window) energy += x * x
+        val rms = sqrt(energy / window.size)
+        val rel = if (rms > 1e-6) best / rms else 0.0
+        open = rel >= thresh
+        return open
+    }
+
+    companion object {
+        private fun dcsDataWord(code9: Int): Int = 0x800 or (code9 and 0x1FF)
+
+        private fun golay23Encode(data12: Int): Int {
+            val gen = 0xC75
+            var poly = (data12 and 0xFFF) shl 11
+            for (i in 22 downTo 11) {
+                if ((poly shr i) and 1 != 0) {
+                    poly = poly xor (gen shl (i - 11))
+                }
+            }
+            return (data12 and 0xFFF) or ((poly and 0x7FF) shl 12)
+        }
+    }
+}
+
+/** Linux carrier squelch for tone_type none. */
+class CarrierSquelch(sampleRate: Int) : Detector {
+    private val thresh = 0.018
+    private val hyst = 0.012
+    private val needHits = 2
+    private val needMiss = 3
+    private val block = max(160, sampleRate / 20)
+    private var open = false
+    private var hits = 0
+    private var misses = 0
+    private var n = 0
+    private var total = 0.0
+
+    override fun process(samples: FloatArray): Boolean {
+        for (s in samples) {
+            val x = s.toDouble()
+            total += x * x
+            n++
+            if (n >= block) {
+                val rms = sqrt(total / n)
+                val limit = if (open) hyst else thresh
+                if (rms >= limit) {
+                    hits++
+                    misses = 0
+                    if (hits >= needHits) open = true
+                } else {
+                    misses++
+                    hits = 0
+                    if (misses >= needMiss) open = false
+                }
+                n = 0
+                total = 0.0
+            }
+        }
+        return open
     }
 }

@@ -57,7 +57,7 @@ class FeederEngine(private val context: Context) {
     private val tuners = ConcurrentHashMap<String, SdrTuner>()
     private val channelRuntime = ConcurrentHashMap<String, ChannelRuntime>()
     private val sessions = ConcurrentHashMap<String, Mrs1Client>()
-    /** Persistent multi-channel NFM demod state keyed by receiver id. */
+    /** Persistent FFT channelizer (or host fallback) keyed by receiver id. */
     private val nfmByReceiver = ConcurrentHashMap<String, Pair<String, MultiChannelNfm>>()
 
     @Volatile private var digitalStatus = DigitalStatus()
@@ -320,8 +320,9 @@ class FeederEngine(private val context: Context) {
         digitalStatus = DigitalStatus(
             enabled = cfg.digital.enabled,
             receiving = false,
-            detail = if (cfg.digital.enabled) "DMR stub · waiting" else "off",
+            detail = if (cfg.digital.enabled) "DMR mbelib · waiting" else "off",
         )
+        nfmByReceiver.values.forEach { it.second.close() }
         nfmByReceiver.clear()
         Log.i(TAG, "rebuild $reason receivers=${assignment.receivers.size} usb=${devices.size}")
     }
@@ -331,7 +332,7 @@ class FeederEngine(private val context: Context) {
         tuners.keys.toList().forEach { id ->
             if (id !in needed) {
                 tuners.remove(id)?.close()
-                nfmByReceiver.remove(id)
+                nfmByReceiver.remove(id)?.second?.close()
             }
         }
     }
@@ -403,7 +404,7 @@ class FeederEngine(private val context: Context) {
         if (ch.digital) {
             val heard = channelRuntime[ch.id]?.lastHeardAt ?: 0L
             if (heard > 0L && System.currentTimeMillis() - heard < 3000L) return ""
-            return "DMR voice cannot be played (AMBE). The bar lights green when a DMR sync word is heard."
+            return "Listening for DMR. Clear voice uses mbelib; encrypted bursts stay silent."
         }
         val session = sessions.entries.firstOrNull { it.key.contains("|${ch.id}|") }?.value
         if (session != null && !session.online()) {
@@ -642,10 +643,10 @@ class FeederEngine(private val context: Context) {
         )
         for (ch in cfg.channels.filter { it.enabled && it.digital }) {
             val rt = channelRuntime[ch.id] ?: continue
-            if (result.sync) {
+                if (result.sync) {
                 rt.lastHeardAt = now
                 rt.toneOpen = true
-                rt.quality = "DMR sync"
+                if (rt.quality != "Clear" && rt.quality != "encrypted") rt.quality = "DMR sync"
             } else if (rt.lastHeardAt == 0L || now - rt.lastHeardAt > 800L) {
                 rt.toneOpen = false
                 if (rt.quality == "DMR sync") rt.quality = "—"
@@ -658,17 +659,28 @@ class FeederEngine(private val context: Context) {
                 lastTalkgroup = call.talkgroup,
                 lastChannelId = route.channelId,
             )
+            // Only the routed talkgroup channel opens; siblings stay quiet.
+            for (other in cfg.channels.filter { it.enabled && it.digital && it.id != route.channelId }) {
+                channelRuntime[other.id]?.let { o ->
+                    if (o.toneOpen && (o.lastHeardAt == 0L || now - o.lastHeardAt > 400L)) {
+                        o.toneOpen = false
+                    }
+                }
+            }
+            rt.toneOpen = true
+            rt.lastHeardAt = now
             if (call.encrypted || call.pcm.isEmpty()) {
                 rt.quality = "encrypted"
                 continue
             }
-            rt.lastHeardAt = now
             rt.lastUnitId = call.radioId
             rt.calls++
             rt.airtimeMs += (call.pcm.size * 1000L / cfg.opusHz)
             rt.quality = "Clear"
             val opus = rt.encoder.encode(call.pcm)
             sendToChannel(route.channelId, opus)
+            rt.lastSentAt = now
+            rt.lastAudioAt = now
         }
     }
 
