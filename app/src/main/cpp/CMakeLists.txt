@@ -12,7 +12,7 @@ set(OPUS_ROOT ${TP}/opus)
 # --- kissfft (float, generic C) ---
 add_library(kissfft STATIC ${TP}/kissfft/kiss_fft.c)
 target_include_directories(kissfft PUBLIC ${TP}/kissfft)
-target_compile_options(kissfft PRIVATE -O3 -w)
+target_compile_options(kissfft PRIVATE -O3 -ffast-math -w)
 
 # --- libopus (float, alloca, no intrinsics / DNN) ---
 # The vendored checkout lacks opus/cmake and opus/dnn, so add_subdirectory(third_party/opus)
@@ -48,11 +48,14 @@ target_compile_options(mbe PRIVATE -O2 -w)
 # --- feeder JNI library ---
 add_library(meshrelay_native SHARED
     native_bridge.cpp
+    airspy_iq.cpp
     channelizer.cpp
     opus_encoder.cpp
     dmr_decoder.cpp
 )
-target_compile_options(meshrelay_native PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+target_compile_options(meshrelay_native PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
+# Lets the 20 Msps half-band FIR vectorize; channelizer.cpp relies on NaN checks, so not global.
+set_source_files_properties(airspy_iq.cpp PROPERTIES COMPILE_OPTIONS "-ffast-math")
 
 find_library(log-lib log)
 

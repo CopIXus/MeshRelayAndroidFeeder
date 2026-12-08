@@ -4,14 +4,20 @@ import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbEndpoint
+import android.hardware.usb.UsbRequest
+import android.os.Process
 import android.util.Log
 import us.copix.meshrelay.feeder.plan.Profile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeoutException
 
 /**
  * Airspy One / Mini / R2 over the vendor USB protocol used by libairspy.
- * Unpacked 12-bit offset-binary IQ (uint16 I, uint16 Q), converted to float.
+ * The radio streams unpacked 12-bit REAL samples at twice the IQ rate; a reader thread
+ * keeps [TRANSFER_COUNT] bulk transfers queued so the stream is gap-free, and
+ * [AirspyIqConverter] turns each transfer into contiguous float IQ.
  * Does not invent samples when the radio is silent or the transfer times out.
  */
 class AirspyTuner(
@@ -22,20 +28,30 @@ class AirspyTuner(
     private val device: UsbDevice,
     private val connection: UsbDeviceConnection,
 ) : SdrTuner {
-    override var sampleDrops: Long = 0
-    override var usbFrames: Long = 0
+    @Volatile override var sampleDrops: Long = 0
+    @Volatile override var usbFrames: Long = 0
     override var simFallbacks: Long = 0
 
     private var streaming = false
     private var configured = false
     private var endpoint: UsbEndpoint? = null
     private var rateHz: Int = (profile.sampleRateMhz * 1_000_000).toInt()
-    private var status = "airspy-pending"
-    private val raw = ByteArray(16 * 1024)
+    @Volatile private var status = "airspy-pending"
+    @Volatile private var liveMsps = 0.0
+    private var reader: Reader? = null
+    private val free = ArrayBlockingQueue<FloatArray>(POOL_CHUNKS)
+    private val ready = ArrayBlockingQueue<FloatArray>(POOL_CHUNKS + 8)
+
+    init {
+        repeat(POOL_CHUNKS) { free.offer(FloatArray(CHUNK_FLOATS)) }
+    }
 
     override fun sampleRateHz(): Double = rateHz.toDouble()
 
-    override fun iqSource(): String = status
+    override fun iqSource(): String {
+        val live = liveMsps
+        return if (streaming && live > 0.0) "$status · ${"%.2f".format(live)} live" else status
+    }
 
     override fun fault(): String =
         if (status.contains("Msps") && !status.contains("failed")) "" else status
@@ -74,6 +90,7 @@ class AirspyTuner(
     }
 
     override fun close() {
+        stopReader()
         if (streaming) {
             vendorOut(CMD_RECEIVER_MODE, RECEIVER_OFF, 0, null)
             streaming = false
@@ -98,39 +115,153 @@ class AirspyTuner(
         }
         if (!streaming) {
             vendorOut(CMD_RECEIVER_MODE, RECEIVER_OFF, 0, null)
+            val ep = endpoint
+            if (ep == null) {
+                status = "airspy-no-endpoint"
+                return
+            }
+            // Queue transfers before RX so the radio's FIFO never overflows at start.
+            startReader(ep)
             val started = vendorOut(CMD_RECEIVER_MODE, RECEIVER_RX, 0, null)
             streaming = started == 0
             status = if (streaming) {
                 "airspy ${"%.3f".format(rateHz / 1e6)} Msps"
             } else {
+                stopReader()
                 "airspy-rx-start-failed ($started)"
             }
             Log.i(TAG, "rx mode $status center=$centerMhz")
         }
     }
 
+    /** Next contiguous IQ chunk (interleaved I,Q) or empty when none is waiting. */
     override fun readIq(maxSamples: Int): FloatArray {
-        val ep = endpoint
-        if (!streaming || ep == null) return FloatArray(0)
-        // Each complex sample is 4 bytes (uint16 I + uint16 Q). Android bulk cap is 16 KiB.
-        val wantBytes = (maxSamples.coerceAtLeast(4) * 2).coerceAtMost(raw.size)
-        val aligned = wantBytes - (wantBytes % 4)
-        val n = connection.bulkTransfer(ep, raw, aligned, 20)
-        if (n < 4) {
-            sampleDrops++
-            return FloatArray(0)
+        if (!streaming) return FloatArray(0)
+        return ready.poll() ?: FloatArray(0)
+    }
+
+    override fun recycle(iq: FloatArray) {
+        if (iq.size == CHUNK_FLOATS) free.offer(iq)
+    }
+
+    private fun startReader(ep: UsbEndpoint) {
+        stopReader()
+        while (true) {
+            val stale = ready.poll() ?: break
+            recycle(stale)
         }
-        usbFrames++
-        val samples = n / 2
-        val out = FloatArray(samples)
-        var b = 0
-        var o = 0
-        while (b + 1 < n) {
-            val u = (raw[b].toInt() and 0xff) or ((raw[b + 1].toInt() and 0xff) shl 8)
-            out[o++] = (u - 2048) / 2048f
-            b += 2
+        reader = Reader(ep).also { it.start() }
+    }
+
+    private fun stopReader() {
+        val r = reader ?: return
+        reader = null
+        r.running = false
+        try {
+            r.join(1500)
+        } catch (_: InterruptedException) {
         }
-        return if (o == out.size) out else out.copyOf(o)
+    }
+
+    private inner class Reader(private val ep: UsbEndpoint) : Thread("airspy-$id") {
+        @Volatile var running = true
+        private val converter = AirspyIqConverter()
+
+        override fun run() {
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+            } catch (_: Exception) {
+            }
+            val requests = ArrayList<UsbRequest>(TRANSFER_COUNT)
+            try {
+                repeat(TRANSFER_COUNT) {
+                    val req = UsbRequest()
+                    if (!req.initialize(connection, ep)) {
+                        req.close()
+                        return@repeat
+                    }
+                    val buf = ByteBuffer.allocateDirect(TRANSFER_BYTES)
+                    req.clientData = buf
+                    if (req.queue(buf)) requests += req else req.close()
+                }
+                if (requests.isEmpty()) {
+                    status = "airspy-usb-queue-failed"
+                    return
+                }
+                Log.i(TAG, "reader queued ${requests.size} x $TRANSFER_BYTES bytes")
+                var windowStart = System.nanoTime()
+                var windowBytes = 0L
+                while (running) {
+                    val done = try {
+                        connection.requestWait(250)
+                    } catch (_: TimeoutException) {
+                        null
+                    } ?: continue
+                    val buf = done.clientData as? ByteBuffer ?: continue
+                    val n = buf.position()
+                    if (n >= 4) {
+                        usbFrames++
+                        windowBytes += n
+                        deliver(buf, n)
+                    }
+                    buf.clear()
+                    if (running && !done.queue(buf)) {
+                        Log.w(TAG, "requeue failed")
+                        requests.remove(done)
+                        done.close()
+                        if (requests.isEmpty()) break
+                    }
+                    val now = System.nanoTime()
+                    if (now - windowStart >= 1_000_000_000L) {
+                        liveMsps = windowBytes / 4.0 / ((now - windowStart) / 1e9) / 1e6
+                        windowStart = now
+                        windowBytes = 0
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "airspy reader stopped", e)
+            } finally {
+                requests.forEach {
+                    try {
+                        it.cancel()
+                    } catch (_: Exception) {
+                    }
+                }
+                // Reap cancelled transfers before freeing them.
+                var pending = requests.size
+                while (pending > 0) {
+                    val r = try {
+                        connection.requestWait(100)
+                    } catch (_: Exception) {
+                        null
+                    } ?: break
+                    if (r in requests) pending--
+                }
+                requests.forEach {
+                    try {
+                        it.close()
+                    } catch (_: Exception) {
+                    }
+                }
+                converter.close()
+                liveMsps = 0.0
+            }
+        }
+
+        private fun deliver(buf: ByteBuffer, bytes: Int) {
+            val chunk = free.poll()
+            if (chunk == null) {
+                // Engine is behind; this transfer is lost and the next chunk starts a new run.
+                sampleDrops++
+                return
+            }
+            val written = converter.convert(buf, bytes, chunk)
+            val out = if (written == chunk.size) chunk else chunk.copyOf(written).also { recycle(chunk) }
+            if (written <= 0 || !ready.offer(out)) {
+                sampleDrops++
+                recycle(out)
+            }
+        }
     }
 
     private fun configure() {
@@ -153,10 +284,11 @@ class AirspyTuner(
             rates += 6_000_000
             rates += 3_000_000
         }
-        // Widest rate that is a real IQ rate. Closest-to-6 picked 2.5 MHz over 10 MHz
-        // and left sheriff/rescue outside the tuner.
-        val usable = rates.filter { it in 1_000_000..20_000_000 }
-        val chosen = (if (usable.isNotEmpty()) usable else rates).maxOrNull() ?: rates.first()
+        // Narrowest IQ rate that still covers the planner's profile span (USB carries 4 bytes
+        // per IQ sample, so 10 MSPS is 40 MB/s). R2 firmware lists only 10 and 2.5 MSPS.
+        val usable = rates.filter { it in 1_000_000..20_000_000 }.ifEmpty { rates }
+        val want = (profile.sampleRateMhz * 1_000_000).toInt()
+        val chosen = usable.filter { it >= want }.minOrNull() ?: usable.maxOrNull() ?: rates.first()
         val index = rates.indexOf(chosen).coerceAtLeast(0)
         rateHz = rates[index]
         val pack = vendorIn(CMD_SET_PACKING, 0, 0, ByteArray(1))
@@ -196,6 +328,10 @@ class AirspyTuner(
         private const val CMD_SET_PACKING = 26
         private const val RECEIVER_OFF = 0
         private const val RECEIVER_RX = 1
+        private const val TRANSFER_BYTES = 64 * 1024
+        private const val TRANSFER_COUNT = 32
+        private const val CHUNK_FLOATS = TRANSFER_BYTES / 2
+        private const val POOL_CHUNKS = 128
 
         fun isAirspy(device: UsbDevice): Boolean =
             device.vendorId == 0x1d50 && device.productId in setOf(0x60a1, 0x60a2)

@@ -40,6 +40,42 @@ class ToneGateTest {
     }
 
     @Test
+    fun noiseSquelchOpensOnQuietingCarrier() {
+        val rate = 16000
+        val sq = NoiseSquelch(rate)
+        // Voice band + CTCSS, as a radio limits it: nothing above 3 kHz.
+        val voice = FloatArray(rate / 2) { i ->
+            (0.5 * sin(2.0 * PI * 1000.0 * i / rate) + 0.15 * sin(2.0 * PI * 100.0 * i / rate)).toFloat()
+        }
+        assertTrue(sq.process(voice))
+        assertTrue(sq.level < 0.05)
+    }
+
+    @Test
+    fun noiseSquelchStaysShutOnDiscriminatorNoise() {
+        val rate = 16000
+        val sq = NoiseSquelch(rate)
+        val rnd = java.util.Random(7)
+        val noise = FloatArray(rate) { (rnd.nextGaussian() * 0.6).toFloat().coerceIn(-1f, 1f) }
+        assertFalse(sq.process(noise))
+        assertTrue(sq.level > 0.3)
+    }
+
+    @Test
+    fun gateSendsNothingWhenOnlyNoiseIsPresent() {
+        val rate = 16000
+        val g = ToneGate("dcs", 0.0, "023", rate, 250, 1000)
+        val rnd = java.util.Random(11)
+        var t = 0L
+        repeat(100) {
+            val chunk = FloatArray(320) { (rnd.nextGaussian() * 0.6).toFloat().coerceIn(-1f, 1f) }
+            val r = g.process(chunk, t)
+            assertTrue(r.transmit.isEmpty())
+            t += 20
+        }
+    }
+
+    @Test
     fun goertzelIgnoresNeighborTone() {
         val rate = 16000
         val det = CtcssDetector(100.0, rate)

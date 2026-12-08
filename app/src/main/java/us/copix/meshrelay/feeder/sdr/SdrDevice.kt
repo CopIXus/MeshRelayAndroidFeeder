@@ -19,6 +19,8 @@ interface SdrTuner {
     fun tune(centerMhz: Double, gain: Double, ppm: Double = 0.0)
     /** Read interleaved float IQ samples. May return empty if not streaming. */
     fun readIq(maxSamples: Int = 16384): FloatArray
+    /** Hands a chunk from [readIq] back once every consumer is done with it. */
+    fun recycle(iq: FloatArray) {}
     fun iqSource(): String
     /** Empty when this tuner is producing real samples. Otherwise what the operator must do. */
     fun fault(): String = ""

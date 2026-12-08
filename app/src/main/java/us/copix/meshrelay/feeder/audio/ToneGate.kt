@@ -4,6 +4,8 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 data class GateResult(
@@ -15,6 +17,9 @@ data class GateResult(
 /**
  * Tone gate matching the Linux feeder: Goertzel CTCSS (~400 ms blocks, thresh 0.17 / hyst 0.11),
  * Golay DCS correlation, or carrier RMS squelch for tone_type none.
+ *
+ * Every mode also requires an FM carrier ([NoiseSquelch]), so discriminator noise on an
+ * empty channel is never sent; hang time after the carrier drops is sent as silence.
  */
 class ToneGate(
     private val toneType: String,
@@ -28,14 +33,22 @@ class ToneGate(
     private var hangUntil = 0L
     private val prerollSamples = (sampleRate * prerollMs / 1000).coerceAtLeast(0)
     private val buf = ArrayDeque<Float>()
+    private val squelch = NoiseSquelch(sampleRate)
     private val detector: Detector = when {
         toneType.equals("ctcss", ignoreCase = true) && toneHz > 0 -> CtcssDetector(toneHz, sampleRate)
         toneType.equals("dcs", ignoreCase = true) && dcsCode.isNotBlank() -> DcsDetector(dcsCode, sampleRate)
         else -> CarrierSquelch(sampleRate)
     }
 
+    /** Last 20 ms HF noise RMS (1.0 = 5 kHz deviation), or -1 before the first block. */
+    fun noiseLevel(): Double = squelch.level
+
+    fun carrier(): Boolean = squelch.isOpen()
+
     fun process(samples: FloatArray, nowMs: Long = System.currentTimeMillis()): GateResult {
-        val tone = detector.process(samples)
+        val carrier = squelch.process(samples)
+        val code = detector.process(samples)
+        val tone = code && carrier
 
         if (prerollSamples > 0) {
             samples.forEach { buf.addLast(it) }
@@ -47,18 +60,18 @@ class ToneGate(
             hangUntil = nowMs + hangMs
             if (!open) {
                 open = true
-                val out = if (buf.isEmpty()) samples.copyOf() else {
-                    val pre = buf.toFloatArray()
-                    buf.clear()
-                    pre + samples
-                }
+                // The preroll buffer already ends with this chunk; sending both repeated it.
+                val pre = buf.toFloatArray()
+                buf.clear()
+                val out = if (pre.size >= samples.size) pre else samples.copyOf()
                 return GateResult(open = true, transmit = out)
             }
             return GateResult(open = true, transmit = samples.copyOf())
         }
 
         if (open && nowMs < hangUntil) {
-            return GateResult(open = true, transmit = samples.copyOf())
+            val out = if (carrier) samples.copyOf() else FloatArray(samples.size)
+            return GateResult(open = true, transmit = out)
         }
 
         val end = wasOpen && open
@@ -71,6 +84,101 @@ class ToneGate(
 
 private interface Detector {
     fun process(samples: FloatArray): Boolean
+}
+
+/**
+ * FM noise squelch. Without a carrier the discriminator output is broadband noise; with one,
+ * the band above voice (radios splatter-filter at 3 kHz) goes quiet. RMS of a 4th-order
+ * Butterworth high-pass at ~4.5 kHz over 20 ms blocks, with hysteresis.
+ */
+class NoiseSquelch(sampleRate: Int) : Detector {
+    private val openBelow = 0.22
+    private val closeAbove = 0.32
+    private val needHits = 2
+    private val needMiss = 3
+    private val block = max(80, sampleRate / 50)
+    private val hp1: Biquad
+    private val hp2: Biquad
+    private var open = false
+    private var hits = 0
+    private var misses = 0
+    private var n = 0
+    private var total = 0.0
+
+    @Volatile var level: Double = -1.0
+        private set
+
+    init {
+        val fc = min(4500.0, 0.3 * sampleRate)
+        hp1 = Biquad.highPass(fc, sampleRate.toDouble(), 0.5411961)
+        hp2 = Biquad.highPass(fc, sampleRate.toDouble(), 1.3065630)
+    }
+
+    fun isOpen(): Boolean = open
+
+    override fun process(samples: FloatArray): Boolean {
+        for (s in samples) {
+            val y = hp2.step(hp1.step(s.toDouble()))
+            total += y * y
+            n++
+            if (n >= block) {
+                val rms = sqrt(total / n)
+                level = rms
+                val quiet = if (open) rms < closeAbove else rms < openBelow
+                if (quiet) {
+                    hits++
+                    misses = 0
+                    if (hits >= needHits) open = true
+                } else {
+                    misses++
+                    hits = 0
+                    if (misses >= needMiss) open = false
+                }
+                n = 0
+                total = 0.0
+            }
+        }
+        return open
+    }
+}
+
+/** RBJ cookbook biquad (direct form I). */
+class Biquad private constructor(
+    private val b0: Double,
+    private val b1: Double,
+    private val b2: Double,
+    private val a1: Double,
+    private val a2: Double,
+) {
+    private var x1 = 0.0
+    private var x2 = 0.0
+    private var y1 = 0.0
+    private var y2 = 0.0
+
+    fun step(x: Double): Double {
+        val y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+        x2 = x1
+        x1 = x
+        y2 = y1
+        y1 = y
+        return y
+    }
+
+    companion object {
+        fun highPass(fc: Double, fs: Double, q: Double): Biquad {
+            val w0 = 2.0 * PI * fc / fs
+            val alpha = sin(w0) / (2.0 * q)
+            val c = cos(w0)
+            val a0 = 1.0 + alpha
+            return Biquad(
+                b0 = (1.0 + c) / 2.0 / a0,
+                b1 = -(1.0 + c) / a0,
+                b2 = (1.0 + c) / 2.0 / a0,
+                a1 = -2.0 * c / a0,
+                a2 = (1.0 - alpha) / a0,
+            )
+        }
+    }
 }
 
 /** Linux CTCSS Goertzel block detector (internal/audio/ctcss.go). */
@@ -121,12 +229,14 @@ class CtcssDetector(toneHz: Double, sampleRate: Int) : Detector {
     }
 }
 
-/** Linux DCS Golay correlator (internal/audio/dcs.go). */
+/** Linux DCS Golay correlator (internal/audio/dcs.go), evaluated every ~20 ms. */
 class DcsDetector(code: String, sampleRate: Int) : Detector {
     private val bits: DoubleArray
     private val samplesPerBit = sampleRate / 134.4
     private val thresh = 0.35
     private val window: DoubleArray
+    private val evalEvery = max(1, sampleRate / 50)
+    private var sinceEval = 0
     private var winPos = 0
     private var open = false
 
@@ -145,6 +255,9 @@ class DcsDetector(code: String, sampleRate: Int) : Detector {
             window[winPos] = s.toDouble()
             winPos = (winPos + 1) % window.size
         }
+        sinceEval += samples.size
+        if (sinceEval < evalEvery) return open
+        sinceEval = 0
         var best = 0.0
         for (pol in 0 until 2) {
             val sign = if (pol == 0) 1.0 else -1.0

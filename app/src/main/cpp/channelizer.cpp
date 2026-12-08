@@ -105,6 +105,7 @@ struct Channelizer {
     kiss_fft_cfg fwd = nullptr;
     kiss_fft_cfg inv = nullptr;
     std::vector<float> window;
+    std::vector<float> synthWindow;
     std::vector<kiss_fft_cpx> input;
     size_t inputHead = 0;
     std::vector<kiss_fft_cpx> timeBuf;
@@ -131,6 +132,16 @@ void resetSlotState(Channelizer* c, ChannelSlot& s) {
     s.tNext = 0.0;
     s.prevY = 0.0f;
     s.pcm.clear();
+}
+
+/** Linear to +/-kKnee, then a tanh knee that never exceeds +/-1 (no flat-top clicks). */
+float softLimit(float v) {
+    constexpr float kKnee = 0.8f;
+    constexpr float kRoom = 1.0f - kKnee;
+    float a = std::fabs(v);
+    if (a <= kKnee) return v;
+    float out = kKnee + kRoom * std::tanh((a - kKnee) / kRoom);
+    return v < 0.0f ? -out : out;
 }
 
 void emitBaseband(Channelizer* c, ChannelSlot& s, float zr, float zi) {
@@ -170,7 +181,7 @@ void emitBaseband(Channelizer* c, ChannelSlot& s, float zr, float zi) {
     while (s.tNext <= 0.0) {
         float frac = static_cast<float>(1.0 + s.tNext);
         float v = s.prevY + frac * (y - s.prevY);
-        s.pcm.push_back(std::max(-1.0f, std::min(1.0f, v)));
+        s.pcm.push_back(softLimit(v));
         s.tNext += c->resampleStep;
     }
     s.prevY = y;
@@ -207,11 +218,14 @@ void processBlock(Channelizer* c) {
         float rr = static_cast<float>(std::cos(ang)) * scale;
         float ri = static_cast<float>(std::sin(ang)) * scale;
 
+        // Synthesis half of the sqrt-Hann WOLA pair: tapers the circular-convolution wrap
+        // at both block edges so overlap-add has no seam at the hop rate.
         const int half = M / 2;
         for (int m = 0; m < M; ++m) {
             kiss_fft_cpx& z = s.bbOut[static_cast<size_t>(m)];
-            float zr = z.r * rr - z.i * ri;
-            float zi = z.r * ri + z.i * rr;
+            const float ws = c->synthWindow[static_cast<size_t>(m)];
+            float zr = (z.r * rr - z.i * ri) * ws;
+            float zi = (z.r * ri + z.i * rr) * ws;
             z.r = zr;
             z.i = zi;
         }
@@ -246,10 +260,15 @@ Channelizer* channelizer_create(double sampleRate, int audioRate, int maxChannel
     c->resampleStep = c->bbRate / audioRate;
     c->fwd = kiss_fft_alloc(c->fftSize, 0, nullptr, nullptr);
     c->inv = kiss_fft_alloc(c->bbSize, 1, nullptr, nullptr);
+    // sqrt-Hann analysis x sqrt-Hann synthesis = periodic Hann, which sums to exactly 1 at
+    // 50 % overlap. Synthesis samples sit on the decimated grid (n = m * N / M).
     c->window.resize(static_cast<size_t>(c->fftSize));
-    // Periodic Hann: sums to exactly 1 at 50 % overlap.
     for (int n = 0; n < c->fftSize; ++n) {
-        c->window[static_cast<size_t>(n)] = static_cast<float>(0.5 - 0.5 * std::cos(2.0 * kPi * n / c->fftSize));
+        c->window[static_cast<size_t>(n)] = static_cast<float>(std::sin(kPi * n / c->fftSize));
+    }
+    c->synthWindow.resize(static_cast<size_t>(c->bbSize));
+    for (int m = 0; m < c->bbSize; ++m) {
+        c->synthWindow[static_cast<size_t>(m)] = static_cast<float>(std::sin(kPi * m / c->bbSize));
     }
     c->timeBuf.resize(static_cast<size_t>(c->fftSize));
     c->freqBuf.resize(static_cast<size_t>(c->fftSize));
@@ -359,15 +378,12 @@ Java_us_copix_meshrelay_feeder_audio_FftChannelizer_nativeProcess(
     auto* c = reinterpret_cast<Channelizer*>(handle);
     if (!c) return env->NewObjectArray(0, floatArrCls, nullptr);
 
-    std::vector<float> buf;
-    if (iq) {
-        jsize n = env->GetArrayLength(iq);
-        buf.resize(static_cast<size_t>(n));
-        if (n > 0) env->GetFloatArrayRegion(iq, 0, n, buf.data());
-    }
     std::vector<float*> outs(static_cast<size_t>(c->maxChannels), nullptr);
     std::vector<int> counts(static_cast<size_t>(c->maxChannels), 0);
-    channelizer_process(c, buf.data(), static_cast<int>(buf.size()), outs.data(), counts.data());
+    jsize n = iq ? env->GetArrayLength(iq) : 0;
+    float* src = n > 0 ? static_cast<float*>(env->GetPrimitiveArrayCritical(iq, nullptr)) : nullptr;
+    channelizer_process(c, src, src ? static_cast<int>(n) : 0, outs.data(), counts.data());
+    if (src) env->ReleasePrimitiveArrayCritical(iq, src, JNI_ABORT);
 
     jobjectArray result = env->NewObjectArray(c->maxChannels, floatArrCls, nullptr);
     for (int i = 0; i < c->maxChannels; ++i) {

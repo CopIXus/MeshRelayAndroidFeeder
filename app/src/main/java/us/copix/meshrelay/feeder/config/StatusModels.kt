@@ -36,6 +36,9 @@ data class ChannelStatus(
     val quality: String = "—",
     val traffic: List<Int> = emptyList(),
     val fault: String = "",
+    /** FM noise above the voice band (1.0 = 5 kHz); low means a carrier is present. */
+    @SerialName("squelch_noise") val squelchNoise: Double = -1.0,
+    val carrier: Boolean = false,
 )
 
 @Serializable

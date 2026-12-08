@@ -15,6 +15,10 @@
  *       packet (max 120 ms = 6 frames; any extra stays queued for the next call).
  *       Returns an empty array when less than one frame is buffered.
  *
+ *   external fun nativeEncodeEach(pcm: FloatArray, sampleRate: Int): Array<ByteArray>
+ *       Same per-instance state as nativeEncode, but returns every complete 20 ms frame as
+ *       its own packet (what the Linux feeder sends: one AUDIO_OPUS per 20 ms).
+ *
  *   external fun nativeCreate(sampleRate: Int, bitrate: Int, complexity: Int): Long
  *   external fun nativeEncodeFrames(handle: Long, pcm: FloatArray): Array<ByteArray>
  *       One 20 ms Opus packet per element (empty array when no complete frame).
@@ -208,6 +212,31 @@ Java_us_copix_meshrelay_feeder_audio_OpusEncoder_nativeEncode(
         packet = enc->takeMergedPacket();
     }
     return toByteArray(env, packet);
+}
+
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_us_copix_meshrelay_feeder_audio_OpusEncoder_nativeEncodeEach(
+        JNIEnv* env, jobject thiz, jfloatArray pcm, jint sampleRate) {
+    jclass byteArrCls = env->FindClass("[B");
+    VoiceEncoder* enc = gLegacyEncoders.get(env, thiz);
+    if (!enc) return env->NewObjectArray(0, byteArrCls, nullptr);
+    std::vector<float> samples = readFloats(env, pcm);
+    std::vector<std::vector<uint8_t>> packets;
+    {
+        std::lock_guard<std::mutex> lock(enc->mu);
+        if (!enc->configure(sampleRate, kDefaultBitrate, kDefaultComplexity)) {
+            return env->NewObjectArray(0, byteArrCls, nullptr);
+        }
+        enc->push(samples.data(), static_cast<int>(samples.size()));
+        packets = enc->takeAllPackets();
+    }
+    jobjectArray out = env->NewObjectArray(static_cast<jsize>(packets.size()), byteArrCls, nullptr);
+    for (size_t i = 0; i < packets.size(); ++i) {
+        jbyteArray b = toByteArray(env, packets[i]);
+        env->SetObjectArrayElement(out, static_cast<jsize>(i), b);
+        env->DeleteLocalRef(b);
+    }
+    return out;
 }
 
 extern "C" JNIEXPORT jlong JNICALL

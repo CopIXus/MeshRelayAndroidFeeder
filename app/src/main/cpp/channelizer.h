@@ -1,11 +1,11 @@
 #pragma once
 
 /*
- * FFT channelizer: one shared Hann-windowed FFT (50 % overlap) of the wideband IQ,
- * per-channel bin selection + small IFFT to complex baseband, overlap-add, FM
- * discriminator, audio low-pass and resampling to audioRate.
+ * FFT channelizer: one shared sqrt-Hann-windowed FFT (50 % overlap) of the wideband IQ,
+ * per-channel bin selection + small IFFT to complex baseband, sqrt-Hann synthesis
+ * weighted overlap-add, FM discriminator, audio low-pass and resampling to audioRate.
  *
- * PCM scaling matches NfmDemod.kt: +/-5 kHz deviation -> +/-1.0, clamped.
+ * PCM scaling matches NfmDemod.kt: +/-5 kHz deviation -> +/-1.0, soft-limited.
  * Not thread-safe: one caller thread per Channelizer.
  */
 

@@ -76,6 +76,7 @@ class FeederEngine(private val context: Context) {
         var lastHeardAt: Long = 0L,
         var calls: Long = 0,
         var airtimeMs: Long = 0,
+        var airtimeSamples: Long = 0,
         var lastUnitId: String = "",
         var quality: String = "—",
         val traffic: IntArray = IntArray(TRAFFIC_HISTORY_SEC),
@@ -184,6 +185,8 @@ class FeederEngine(private val context: Context) {
                 quality = rt?.quality ?: "—",
                 traffic = rt?.orderedTraffic() ?: emptyList(),
                 fault = channelFault(ch, assigned, outOfBand),
+                squelchNoise = rt?.gate?.noiseLevel()?.let { Math.round(it * 1000) / 1000.0 } ?: -1.0,
+                carrier = rt?.gate?.carrier() == true,
             )
         }
         val sess = sessions.map { (key, c) ->
@@ -549,21 +552,25 @@ class FeederEngine(private val context: Context) {
                     it.enabled && it.digital && assignment.channels.find { c -> c.channelId == it.id }?.receiverId == r.receiverId
                 }
             } else emptyList()
+            // The tuner buffers a gap-free stream; drain everything queued so the
+            // channelizer always sees contiguous IQ.
             val started = System.nanoTime()
-            var blocks = 0
-            while (blocks < 48 && System.nanoTime() - started < 25_000_000L) {
+            while (System.nanoTime() - started < 60_000_000L) {
                 val iq = tuner.readIq(8192)
                 if (iq.size < 4) break
-                blocks++
-                if (multi != null) {
-                    val pcmMap = multi.process(iq)
-                    for ((chId, pcm) in pcmMap) {
-                        handleAnalog(chId, pcm, now, tuner)
+                try {
+                    if (multi != null) {
+                        val pcmMap = multi.process(iq)
+                        for ((chId, pcm) in pcmMap) {
+                            handleAnalog(chId, pcm, now, tuner)
+                        }
                     }
-                }
-                if (digitalChans.isNotEmpty()) {
-                    val freq = digitalChans.map { it.frequencyMhz }.average()
-                    handleDigital(iq, tuner.sampleRateHz(), (freq - r.centerMhz) * 1e6, cfg, now)
+                    if (digitalChans.isNotEmpty()) {
+                        val freq = digitalChans.map { it.frequencyMhz }.average()
+                        handleDigital(iq, tuner.sampleRateHz(), (freq - r.centerMhz) * 1e6, cfg, now)
+                    }
+                } finally {
+                    tuner.recycle(iq)
                 }
             }
         }
@@ -607,7 +614,8 @@ class FeederEngine(private val context: Context) {
             }
             rt.lastAudioAt = now
             rt.lastHeardAt = now
-            rt.airtimeMs += (result.transmit.size * 1000L / 16000)
+            rt.airtimeSamples += result.transmit.size
+            rt.airtimeMs = rt.airtimeSamples * 1000L / 16000
             val unit = rt.mdc?.process(result.transmit).orEmpty()
             if (unit.isNotBlank()) rt.lastUnitId = unit
             val opus = rt.encoder.encode(result.transmit)
@@ -679,12 +687,13 @@ class FeederEngine(private val context: Context) {
         }
     }
 
-    private fun sendToChannel(channelId: String, opus: ByteArray) {
+    private fun sendToChannel(channelId: String, frames: List<ByteArray>) {
+        if (frames.isEmpty()) return
         val rt = channelRuntime[channelId]
         sessions.forEach { (key, client) ->
             if (key.contains("|$channelId|")) {
                 val before = client.sent()
-                client.sendOpus(opus)
+                for (frame in frames) client.sendOpus(frame)
                 if (client.sent() > before) {
                     rt?.lastSentAt = System.currentTimeMillis()
                 }
