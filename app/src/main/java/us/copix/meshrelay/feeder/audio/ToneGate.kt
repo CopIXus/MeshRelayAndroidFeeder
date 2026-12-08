@@ -18,8 +18,9 @@ data class GateResult(
  * Tone gate matching the Linux feeder: Goertzel CTCSS (~400 ms blocks, thresh 0.17 / hyst 0.11),
  * Golay DCS correlation, or carrier RMS squelch for tone_type none.
  *
- * Every mode also requires an FM carrier ([NoiseSquelch]), so discriminator noise on an
- * empty channel is never sent; hang time after the carrier drops is sent as silence.
+ * NFM also requires an FM carrier ([NoiseSquelch]), so discriminator noise on an
+ * empty channel is never sent. AM (aviation) skips the FM noise test and opens on
+ * envelope RMS only. Hang time after the carrier drops is sent as silence.
  */
 class ToneGate(
     private val toneType: String,
@@ -28,26 +29,33 @@ class ToneGate(
     private val sampleRate: Int,
     private val prerollMs: Int,
     private val hangMs: Int,
+    private val am: Boolean = false,
 ) {
     private var open = false
     private var hangUntil = 0L
     private val prerollSamples = (sampleRate * prerollMs / 1000).coerceAtLeast(0)
     private val buf = ArrayDeque<Float>()
-    private val squelch = NoiseSquelch(sampleRate)
+    private val squelch = if (am) null else NoiseSquelch(sampleRate)
+    private val amCarrier = if (am) CarrierSquelch(sampleRate) else null
     private val detector: Detector = when {
+        am -> amCarrier!!
         toneType.equals("ctcss", ignoreCase = true) && toneHz > 0 -> CtcssDetector(toneHz, sampleRate)
         toneType.equals("dcs", ignoreCase = true) && dcsCode.isNotBlank() -> DcsDetector(dcsCode, sampleRate)
         else -> CarrierSquelch(sampleRate)
     }
 
-    /** Last 20 ms HF noise RMS (1.0 = 5 kHz deviation), or -1 before the first block. */
-    fun noiseLevel(): Double = squelch.level
+    /** Last 20 ms HF noise RMS (1.0 = 5 kHz deviation), or -1 before the first block / on AM. */
+    fun noiseLevel(): Double = squelch?.level ?: -1.0
 
-    fun carrier(): Boolean = squelch.isOpen()
+    fun carrier(): Boolean = if (am) amCarrier?.isOpen() == true else squelch?.isOpen() == true
 
     fun process(samples: FloatArray, nowMs: Long = System.currentTimeMillis()): GateResult {
-        val carrier = squelch.process(samples)
-        val code = detector.process(samples)
+        val carrier = if (am) {
+            amCarrier!!.process(samples)
+        } else {
+            squelch!!.process(samples)
+        }
+        val code = if (am) carrier else detector.process(samples)
         val tone = code && carrier
 
         if (prerollSamples > 0) {
@@ -304,7 +312,7 @@ class DcsDetector(code: String, sampleRate: Int) : Detector {
     }
 }
 
-/** Linux carrier squelch for tone_type none. */
+/** Linux carrier squelch for tone_type none / AM envelope RMS. */
 class CarrierSquelch(sampleRate: Int) : Detector {
     private val thresh = 0.018
     private val hyst = 0.012
@@ -316,6 +324,8 @@ class CarrierSquelch(sampleRate: Int) : Detector {
     private var misses = 0
     private var n = 0
     private var total = 0.0
+
+    fun isOpen(): Boolean = open
 
     override fun process(samples: FloatArray): Boolean {
         for (s in samples) {

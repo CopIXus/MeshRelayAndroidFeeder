@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Mesh Relay Feeder</title>
-<link rel="stylesheet" href="/assets/style.css">
+<link rel="stylesheet" href="/assets/style.css?v=1.30">
 </head>
 <body>
 <div class="app">
@@ -14,23 +14,41 @@
 <div class="ht"><h1 id="htitle">Mesh Relay Feeder</h1><small><span id="hver"></span> · <span id="up"></span></small></div>
 <nav class="topnav" aria-label="Views">
 <button type="button" class="navbtn active" data-nav="live">Live</button>
+<button type="button" class="navbtn" data-nav="dashboard">Dashboard</button>
 <button type="button" class="navbtn" data-nav="setup">Setup</button>
 <button type="button" class="navbtn" data-nav="about">About</button>
 </nav>
-<span class="pill"><span id="hdot" class="dot"></span><span id="hstate">…</span></span>
+<div class="linkpills" aria-label="Connections">
+<span class="pill" id="mrsPill" title="MeshRelay sessions"><span id="mrsDot" class="dot"></span><span id="mrsState">MRS —</span></span>
+<span class="pill" id="takPill" title="TAK connection"><span id="takDot" class="dot"></span><span id="takState">TAK —</span></span>
+</div>
 </div>
 </header>
 
 <main class="content" id="content">
 <div id="viewLive">
-<section id="attention" class="attention hide" aria-live="polite"></section>
+<section id="attentionLive" class="attention hide" aria-live="polite"></section>
 <section class="card">
-<div class="m" id="met"></div>
-<h3 class="sect">Receivers</h3>
-<div id="rxStrip" class="rxstrip hint">Loading assignment…</div>
 <h3 class="sect">Channels <span class="hint">(10 min · dark idle · blue heard · green open)</span></h3>
 <div class="phones" id="chCards"></div>
 <div class="tablewrap" id="chTable"></div>
+<h3 class="sect">Audio path <span class="hint">(why a channel is idle, gated, or sending · also GET /api/audio)</span></h3>
+<div id="audioStages" class="audiostages hint">Waiting for status…</div>
+<div id="audioRepeaters" class="rxstrip"></div>
+<pre id="audioLog" class="audiolog hint">No audio events yet.</pre>
+</section>
+</div>
+
+<div id="viewDashboard" class="hide">
+<section id="attention" class="attention hide" aria-live="polite"></section>
+<section class="card">
+<div class="m" id="met"></div>
+<div class="m" id="connMet"></div>
+<div class="m" id="phoneMet"></div>
+<h3 class="sect">Receivers</h3>
+<div id="rxStrip" class="rxstrip hint">Loading assignment…</div>
+<h3 class="sect">USB sticks</h3>
+<div id="usbStrip" class="rxstrip hint">No USB devices yet.</div>
 </section>
 </div>
 
@@ -48,6 +66,7 @@
 <button type="button" class="s" id="addChannel">Add channel</button>
 <button type="button" class="s" id="addVhfMutual">Add VHF mutual-aid presets</button>
 <button type="button" class="s" id="addUhfMutual">Add UHF mutual-aid presets</button>
+<button type="button" class="s" id="addAirband">Add 0A9 / TRI airband</button>
 </div>
 </div></section>
 
@@ -173,6 +192,6 @@
     </div>
   </div>
 </div>
-<script src="/assets/app.js"></script>
+<script src="/assets/app.js?v=1.30"></script>
 </body>
 </html>

@@ -133,8 +133,11 @@ class UsbInventory(context: Context) {
             serial = safeSerial(d),
             vendorId = d.vendorId,
             productId = d.productId,
+            vendorHex = "%04x".format(d.vendorId),
+            productHex = "%04x".format(d.productId),
             profile = profile,
             supported = supported,
+            hasPermission = hasPermission(d),
         )
     }
 

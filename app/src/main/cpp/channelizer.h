@@ -3,9 +3,11 @@
 /*
  * FFT channelizer: one shared sqrt-Hann-windowed FFT (50 % overlap) of the wideband IQ,
  * per-channel bin selection + small IFFT to complex baseband, sqrt-Hann synthesis
- * weighted overlap-add, FM discriminator, audio low-pass and resampling to audioRate.
+ * weighted overlap-add, then NFM discriminator or AM envelope, audio low-pass and
+ * resampling to audioRate.
  *
- * PCM scaling matches NfmDemod.kt: +/-5 kHz deviation -> +/-1.0, soft-limited.
+ * mode: 0 = NFM (default), 1 = AM (aviation / airband).
+ * NFM PCM scaling matches NfmDemod.kt: +/-5 kHz deviation -> +/-1.0, soft-limited.
  * Not thread-safe: one caller thread per Channelizer.
  */
 
@@ -15,7 +17,7 @@ Channelizer* channelizer_create(double sampleRate, int audioRate, int maxChannel
 void channelizer_destroy(Channelizer* c);
 
 /** offsetHz is relative to the tuner center. NaN (or out of band) disables the slot. */
-void channelizer_set_channel(Channelizer* c, int index, double offsetHz);
+void channelizer_set_channel(Channelizer* c, int index, double offsetHz, int mode);
 
 /**
  * Feeds interleaved float I,Q (any length; partial blocks are buffered).

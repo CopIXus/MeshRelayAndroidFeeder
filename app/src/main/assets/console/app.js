@@ -99,8 +99,9 @@ async function api(path, opts = {}) {
 }
 
 function setView(v) {
-  if (v !== 'live' && v !== 'setup' && v !== 'about') v = 'live';
+  if (v !== 'live' && v !== 'dashboard' && v !== 'setup' && v !== 'about') v = 'live';
   $('viewLive').classList.toggle('hide', v !== 'live');
+  if ($('viewDashboard')) $('viewDashboard').classList.toggle('hide', v !== 'dashboard');
   $('viewSetup').classList.toggle('hide', v !== 'setup');
   $('viewAbout').classList.toggle('hide', v !== 'about');
   document.querySelectorAll('[data-nav]').forEach((b) => b.classList.toggle('active', b.dataset.nav === v));
@@ -174,8 +175,114 @@ function paintSpark(canvas, traf) {
 }
 
 function channelHint(c) {
-  const mhz = c.frequency_mhz ? Number(c.frequency_mhz).toFixed(4) + ' MHz' : '—';
-  return mhz + ' · calls ' + (c.calls || 0) + ' · unit ' + (c.last_unit_id || '—') + ' · ' + (c.quality || '—');
+  const mhz = (c.receive_mhz || c.frequency_mhz)
+    ? Number(c.receive_mhz || c.frequency_mhz).toFixed(4) + ' MHz'
+    : '—';
+  const stage = c.stage || (c.carrier ? 'carrier' : 'idle');
+  const bits = [mhz, stage];
+  if (c.stage_detail) bits.push(c.stage_detail);
+  else {
+    bits.push('calls ' + (c.calls || 0));
+    bits.push('unit ' + (c.last_unit_id || '—'));
+    bits.push(c.quality || '—');
+  }
+  if (!c.digital && c.carrier) bits.push('carrier');
+  if (!c.digital && c.squelch_noise != null && c.squelch_noise >= 0) bits.push('noise ' + Number(c.squelch_noise).toFixed(3));
+  if (c.digital && c.last_talkgroup) bits.push('TG ' + c.last_talkgroup);
+  if (c.unrouted) bits.push('unrouted');
+  if (c.encrypted) bits.push('encrypted');
+  return bits.join(' · ');
+}
+
+function stageBadgeClass(stage) {
+  if (!stage) return '';
+  if (stage === 'sending' || stage === 'Open') return 'ok';
+  if (stage.indexOf('carrier') >= 0 || stage.indexOf('sync') >= 0 || stage === 'unrouted' || stage === 'encrypted') return 'warn';
+  if (stage === 'disabled') return 'bad';
+  return '';
+}
+
+function renderAudio(st) {
+  const audio = st.audio || {};
+  const stages = audio.channels || st.channels || [];
+  const box = $('audioStages');
+  if (box) {
+    box.innerHTML = stages.length
+      ? stages.map((c) => {
+          const cls = stageBadgeClass(c.stage);
+          const sess = c.session_online ? 'session online' : (c.session_error || 'no session');
+          const sent = (c.frames_sent != null) ? (' · sent ' + c.frames_sent) : '';
+          const drop = (c.frames_dropped) ? (' · drop ' + c.frames_dropped) : '';
+          const age = (c.last_sent_age_ms != null && c.last_sent_age_ms >= 0)
+            ? (' · last send ' + Math.round(c.last_sent_age_ms / 1000) + 's ago')
+            : '';
+          return `<div class="audiostage"><b>${esc(c.name || c.id)} · <span class="bd ${cls}">${esc(c.stage || 'idle')}</span></b>` +
+            `<em>${esc(c.detail || c.stage_detail || '')}${c.digital ? ' · digital' : ' · analog'} · ${esc(sess)}${sent}${drop}${age}</em></div>`;
+        }).join('')
+      : '<span class="hint">No channels configured.</span>';
+  }
+  const reps = (audio.repeaters || (st.digital && st.digital.repeaters) || []);
+  const repBox = $('audioRepeaters');
+  if (repBox) {
+    repBox.innerHTML = reps.length
+      ? reps.map((r) =>
+          `<div class="rxchip"><b>${Number(r.receive_mhz || 0).toFixed(4)} MHz · <span class="bd ${r.sync ? 'ok' : ''}">${r.sync ? 'sync' : 'idle'}</span></b>` +
+          `<em>${esc(r.detail || '')} · TG ${esc(r.last_talkgroup || '—')} · syncs ${r.sync_count || 0} · LC ${r.lc_hits || 0} · errs ${r.voice_errs || 0} · slice ${r.slice_rejects || 0} · ${r.decode_us || 0} µs</em></div>`
+        ).join('')
+      : '';
+  }
+  const log = $('audioLog');
+  if (log) {
+    const events = audio.events || [];
+    log.textContent = events.length
+      ? events.map((e) => {
+          const t = e.at ? new Date(e.at).toLocaleTimeString() : '';
+          return `${t}  ${e.channel || '—'}  ${e.kind || ''}  ${e.message || ''}`;
+        }).join('\n')
+      : 'No audio events yet.';
+  }
+}
+
+function renderPhoneStats(st) {
+  const sys = st.system || {};
+  const phone = (st.audio && st.audio.phone) || {};
+  const cpu = phone.cpu_pct != null && phone.cpu_pct >= 0 ? phone.cpu_pct : sys.cpu_pct;
+  const ramUsed = phone.ram_used_mb != null && phone.ram_used_mb >= 0 ? phone.ram_used_mb : sys.ram_used_mb;
+  const ramAvail = phone.ram_avail_mb != null && phone.ram_avail_mb >= 0 ? phone.ram_avail_mb : sys.ram_avail_mb;
+  const thermal = phone.thermal_status || sys.thermal_status || '—';
+  const tickPct = phone.tick_used_pct != null ? phone.tick_used_pct : sys.tick_used_pct;
+  const tickUsed = phone.tick_used_us != null ? phone.tick_used_us : sys.tick_used_us;
+  const tickBudget = phone.tick_budget_us != null ? phone.tick_budget_us : sys.tick_budget_us;
+  const el = $('phoneMet');
+  if (!el) return;
+  const tickCls = tickPct > 90 ? 'bad' : (tickPct > 60 ? 'warn' : 'ok');
+  const thermCls = (thermal === 'severe' || thermal === 'critical' || thermal === 'emergency') ? 'bad'
+    : (thermal === 'moderate' || thermal === 'light' ? 'warn' : '');
+  el.innerHTML =
+    tile(cpu >= 85 ? 'warn' : '', 'CPU', cpu >= 0 ? (Number(cpu).toFixed(1) + '%') : '—', 'process share') +
+    tile('', 'RAM', (ramUsed >= 0 ? ramUsed + ' MB' : '—'), ramAvail >= 0 ? (ramAvail + ' MB free') : '') +
+    tile(thermCls, 'Thermal', thermal, 'PowerManager') +
+    tile(tickCls, 'Tick budget', tickPct != null ? (Number(tickPct).toFixed(1) + '%') : '—',
+      (tickUsed != null ? tickUsed : '—') + ' / ' + (tickBudget != null ? tickBudget : 60000) + ' µs');
+}
+
+function renderUsb(usb) {
+  const el = $('usbStrip');
+  if (!el) return;
+  const all = usb || [];
+  if (!all.length) {
+    el.innerHTML = '<span class="hint">No USB devices attached.</span>';
+    return;
+  }
+  el.innerHTML = all.map((u) => {
+    const vid = u.vendor_hex || ((u.vendorId || 0).toString(16).padStart(4, '0'));
+    const pid = u.product_hex || ((u.productId || 0).toString(16).padStart(4, '0'));
+    const perm = u.has_permission ? 'granted' : 'denied';
+    const cls = u.has_permission ? 'ok' : 'bad';
+    const support = u.supported === false ? ' · unsupported' : '';
+    return `<div class="rxchip"><b>${esc(u.name || 'USB')} · <span class="bd ${cls}">${perm}</span></b>` +
+      `<em>${vid}:${pid}${support} · ${esc(u.serial || '')}</em></div>`;
+  }).join('');
 }
 
 function renderChannels(chans) {
@@ -189,10 +296,10 @@ function renderChannels(chans) {
       `<div class="hint"></div><div class="ch-fault hide"></div>` +
       `<canvas class="ch-wf" data-ch="${esc(c.id)}" width="320" height="28" aria-hidden="true"></canvas></div>`
     ).join('') : '<p class="hint">No channels configured.</p>';
-    table.innerHTML = '<table><thead><tr><th>Name</th><th>MHz</th><th>Status</th><th>Calls</th><th>Unit</th><th>Quality</th><th>Receiver</th><th>Traffic</th></tr></thead><tbody>' +
+    table.innerHTML = '<table><thead><tr><th>Name</th><th>MHz</th><th>Status</th><th>Stage</th><th>Calls</th><th>Unit</th><th>Quality</th><th>Receiver</th><th>Traffic</th></tr></thead><tbody>' +
       chans.map((c) =>
         `<tr data-id="${esc(c.id)}"><td class="nm"></td><td class="mhz"></td><td><span class="bd"></span></td>` +
-        `<td class="calls"></td><td class="unit"></td><td class="qual"></td><td class="rx"></td>` +
+        `<td class="stage"></td><td class="calls"></td><td class="unit"></td><td class="qual"></td><td class="rx"></td>` +
         `<td><div class="ch-fault hide"></div><canvas class="ch-wf" data-ch="${esc(c.id)}" width="220" height="18" aria-hidden="true"></canvas></td></tr>`
       ).join('') + '</tbody></table>';
   }
@@ -211,10 +318,13 @@ function renderChannels(chans) {
     const row = table.querySelector('tr[data-id="' + c.id + '"]');
     if (!row) return;
     row.querySelector('.nm').textContent = c.name || '';
-    row.querySelector('.mhz').textContent = c.frequency_mhz ? Number(c.frequency_mhz).toFixed(4) : '—';
+    const mhz = c.receive_mhz || c.frequency_mhz;
+    row.querySelector('.mhz').textContent = mhz ? Number(mhz).toFixed(4) : '—';
     const bd = row.querySelector('.bd');
     bd.className = 'bd ' + (c.statusClass || '');
     bd.textContent = c.status || '';
+    const stageEl = row.querySelector('.stage');
+    if (stageEl) stageEl.textContent = c.stage || '—';
     row.querySelector('.calls').textContent = String(c.calls || 0);
     row.querySelector('.unit').textContent = c.last_unit_id || '—';
     row.querySelector('.qual').textContent = c.quality || '—';
@@ -239,48 +349,109 @@ function paintChannelSparks(channels) {
   });
 }
 
-function renderLive(st) {
+function connectionCounts(st) {
+  const sessions = st.sessions || [];
+  const mrsOnline = sessions.filter((s) => s.online).length;
+  const mrsTotal = sessions.length;
+  const tak = st.tak || {};
+  const takOnline = tak.connected || (tak.online ? 1 : 0);
+  const takTotal = tak.configured != null
+    ? tak.configured
+    : (tak.enabled && tak.host ? 1 : 0);
+  return { mrsOnline, mrsTotal, takOnline, takTotal, tak };
+}
+
+function setConnPill(dotId, stateId, pillId, label, online, total) {
+  const dot = $(dotId);
+  const state = $(stateId);
+  const pill = $(pillId);
+  if (!state) return;
+  let cls = 'bad';
+  let text = label + ' 0';
+  if (total <= 0) {
+    cls = '';
+    text = label + ' —';
+  } else if (online >= total) {
+    cls = 'ok';
+    text = label + ' ' + online;
+  } else if (online > 0) {
+    cls = 'warn';
+    text = label + ' ' + online + '/' + total;
+  } else {
+    cls = 'bad';
+    text = label + ' 0/' + total;
+  }
+  if (dot) dot.className = 'dot ' + cls;
+  state.textContent = text;
+  if (pill) {
+    pill.className = 'pill' + (cls ? ' ' + cls : '');
+  }
+}
+
+function renderHeader(st) {
   const sys = st.system || {};
   $('htitle').textContent = (cfg && cfg.ui_title) || 'Mesh Relay Feeder';
   $('hver').textContent = sys.version || '';
   $('up').textContent = st.paused ? 'paused' : 'running';
-  $('hdot').className = 'dot ' + (st.paused ? 'warn' : 'ok');
-  $('hstate').textContent = st.paused ? 'Paused' : 'Receiving';
+  const counts = connectionCounts(st);
+  setConnPill('mrsDot', 'mrsState', 'mrsPill', 'MRS', counts.mrsOnline, counts.mrsTotal);
+  setConnPill('takDot', 'takState', 'takPill', 'TAK', counts.takOnline, counts.takTotal);
+}
 
+function renderAttention(elId, st) {
+  const el = $(elId);
+  if (!el) return;
+  const sys = st.system || {};
   const notes = (st.assignment && st.assignment.notes) || [];
   const debug = (sys && sys.debug_note) || '';
   const dig = st.digital || {};
   const attBits = notes.slice();
   if (debug) attBits.push(debug);
   if (dig.enabled && dig.detail) attBits.push(dig.detail);
-  const att = $('attention');
   if (attBits.length) {
-    att.classList.remove('hide');
-    att.textContent = attBits.join(' · ');
-  } else att.classList.add('hide');
+    el.classList.remove('hide');
+    el.textContent = attBits.join(' · ');
+  } else el.classList.add('hide');
+}
 
-  const online = (st.sessions || []).filter((s) => s.online).length;
-  const totalS = (st.sessions || []).length;
+function renderDashboard(st) {
+  const sys = st.system || {};
+  renderAttention('attention', st);
+  const counts = connectionCounts(st);
   const open = (st.channels || []).filter((c) => c.tone_open).length;
-  $('met').innerHTML =
-    tile(sys.battery_charging ? 'ok' : 'warn', 'Power', sys.battery_charging ? 'charging' : 'battery', (sys.battery_pct >= 0 ? sys.battery_pct + '%' : '')) +
-    tile(...sdrTile(st.usb || [])) +
-    tile(open ? 'ok' : '', 'Tone open', open + ' / ' + (st.channels || []).length, 'active channels') +
-    tile(online === totalS && totalS ? 'ok' : (online ? 'warn' : ''), 'Sessions', online + ' / ' + totalS, 'MeshRelay logins') +
-    tile(st.digital && st.digital.receiving ? 'warn' : '', 'Digital', (st.digital && st.digital.detail) || 'off', st.digital && st.digital.last_talkgroup ? ('TG ' + st.digital.last_talkgroup) : (st.digital && st.digital.channel_energy != null ? ('E ' + Number(st.digital.channel_energy).toFixed(3)) : ''));
+  if ($('met')) {
+    $('met').innerHTML =
+      tile(sys.battery_charging ? 'ok' : 'warn', 'Power', sys.battery_charging ? 'charging' : 'battery', (sys.battery_pct >= 0 ? sys.battery_pct + '%' : '')) +
+      tile(...sdrTile(st.usb || [])) +
+      tile(open ? 'ok' : '', 'Tone open', open + ' / ' + (st.channels || []).length, 'active channels') +
+      tile(st.digital && st.digital.receiving ? 'warn' : '', 'Digital', (st.digital && st.digital.detail) || 'off', st.digital && st.digital.last_talkgroup ? ('TG ' + st.digital.last_talkgroup) : (st.digital && st.digital.channel_energy != null ? ('E ' + Number(st.digital.channel_energy).toFixed(3)) : ''));
+  }
+  if ($('connMet')) {
+    const mrsCls = counts.mrsTotal <= 0 ? '' : (counts.mrsOnline >= counts.mrsTotal ? 'ok' : (counts.mrsOnline ? 'warn' : 'bad'));
+    const takCls = counts.takTotal <= 0 ? '' : (counts.takOnline >= counts.takTotal ? 'ok' : 'bad');
+    const tak = counts.tak;
+    $('connMet').innerHTML =
+      tile(mrsCls, 'MRS', counts.mrsTotal ? (counts.mrsOnline + ' / ' + counts.mrsTotal) : '—', 'MeshRelay sessions') +
+      tile(takCls, 'TAK', counts.takTotal ? (counts.takOnline + ' / ' + counts.takTotal) : '—', tak.detail || (tak.host || 'not configured'));
+  }
+  renderPhoneStats(st);
+  renderUsb(st.usb || []);
 
   const rx = (st.receivers || []);
-  $('rxStrip').innerHTML = rx.length ? rx.map((r) =>
-    `<div class="rxchip"><b>${esc(r.label || r.id)} · <span class="bd ${r.status === 'In use' ? 'ok' : ''}">${esc(r.status)}</span></b>` +
-    `<em>${r.center_mhz ? r.center_mhz.toFixed(3) + ' MHz' : '—'} · ${r.channel_count || 0} ch · ${esc(r.profile)}` +
-    (r.iq_source ? ` · IQ ${esc(r.iq_source)}` : '') +
-    (r.sample_drops ? ` · drops ${r.sample_drops}` : '') +
-    (r.sim_fallbacks ? ` · sim ${r.sim_fallbacks}` : '') +
-    (r.usb_frames ? ` · usb ${r.usb_frames}` : '') + `</em></div>`
-  ).join('') : '<span class="hint">No receivers yet. Plug in SDRs or add channels in Setup.</span>';
-
-  const chans = (st.channels || []).slice().sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
-  renderChannels(chans);
+  if ($('rxStrip')) {
+    $('rxStrip').innerHTML = rx.length ? rx.map((r) =>
+      `<div class="rxchip"><b>${esc(r.label || r.id)} · <span class="bd ${r.status === 'In use' ? 'ok' : ''}">${esc(r.status)}</span></b>` +
+      `<em>${r.center_mhz ? r.center_mhz.toFixed(3) + ' MHz' : '—'} · ${r.channel_count || 0} ch · ${esc(r.profile)}` +
+      (r.rate_msps ? ` · ${Number(r.rate_msps).toFixed(2)} Msps` : '') +
+      (r.live_msps ? ` · live ${Number(r.live_msps).toFixed(2)}` : '') +
+      (r.queue_depth != null ? ` · q ${r.queue_depth}` : '') +
+      (r.iq_source ? ` · IQ ${esc(r.iq_source)}` : '') +
+      (r.sample_drops ? ` · drops ${r.sample_drops}` : '') +
+      (r.drops_per_sec ? ` · ${Number(r.drops_per_sec).toFixed(1)}/s` : '') +
+      (r.sim_fallbacks ? ` · sim ${r.sim_fallbacks}` : '') +
+      (r.usb_frames ? ` · usb ${r.usb_frames}` : '') + `</em></div>`
+    ).join('') : '<span class="hint">No receivers yet. Plug in SDRs or add channels in Setup.</span>';
+  }
 
   if ($('cfgSource')) {
     const when = sys.config_applied_at ? new Date(sys.config_applied_at).toLocaleString() : 'never';
@@ -297,11 +468,24 @@ function renderLive(st) {
   }
 }
 
+function renderLive(st) {
+  renderHeader(st);
+  renderAttention('attentionLive', st);
+  renderDashboard(st);
+  renderAudio(st);
+  const chans = (st.channels || []).slice().sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+  renderChannels(chans);
+}
+
 function channelEditor(c, i) {
   return `<div class="chn" data-i="${i}"><div class="g">
     <div class="full"><label class="l">Name</label><input data-f="name" value="${esc(c.name)}" placeholder="Dispatch"></div>
     <div><label class="l">ID</label><input data-f="id" value="${esc(c.id)}" placeholder="dispatch"></div>
     <div><label class="l">MHz</label><input data-f="frequency_mhz" type="number" step="0.0001" value="${c.frequency_mhz ?? ''}" placeholder="154.000"></div>
+    <div><label class="l">Mode</label><select data-f="mode">
+      <option value="NFM" ${(c.mode||'NFM')==='NFM'?'selected':''}>NFM</option>
+      <option value="AM" ${c.mode==='AM'?'selected':''}>AM (airband)</option>
+    </select></div>
     <div><label class="l">Tone</label><select data-f="tone_type">
       <option value="none" ${c.tone_type==='none'?'selected':''}>None / CSQ</option>
       <option value="ctcss" ${c.tone_type==='ctcss'?'selected':''}>CTCSS</option>
@@ -408,7 +592,7 @@ function collectConfig() {
       priority: Number(read('priority') || 50),
       enabled: !!(g('enabled') && g('enabled').checked),
       digital: !!(g('digital') && g('digital').checked),
-      mode: 'NFM',
+      mode: read('mode') || 'NFM',
     };
   });
   const servers = [...document.querySelectorAll('#srvEditors .chn[data-si]')].map((card) => {
@@ -489,7 +673,7 @@ function wire() {
   document.querySelectorAll('[data-nav]').forEach((b) => b.addEventListener('click', () => setView(b.dataset.nav)));
   window.addEventListener('hashchange', () => {
     const hash = (location.hash || '').replace(/^#/, '').toLowerCase();
-    if (hash === 'about' || hash === 'setup' || hash === 'live') setView(hash);
+    if (hash === 'about' || hash === 'setup' || hash === 'live' || hash === 'dashboard') setView(hash);
   });
   document.querySelectorAll('.cl > h2').forEach((h) => h.addEventListener('click', () => h.parentElement.classList.toggle('open')));
   $('expandAll').onclick = () => document.querySelectorAll('.cl').forEach((c) => c.classList.add('open'));
@@ -534,6 +718,15 @@ function wire() {
     { id:'utac41', name:'UTAC41', frequency_mhz:453.4625, tone_type:'none', enabled:true, mode:'NFM', priority:51 },
     { id:'utac42', name:'UTAC42', frequency_mhz:453.7125, tone_type:'none', enabled:true, mode:'NFM', priority:52 },
     { id:'utac43', name:'UTAC43', frequency_mhz:453.8625, tone_type:'none', enabled:true, mode:'NFM', priority:53 },
+  ]);
+  // FAA/AirNav: KTRI tower/ground/approach + 0A9 CTAF/AWOS. TRI pins spread ~150–200 m so map icons do not stack.
+  $('addAirband').onclick = () => mergePreset([
+    { id:'tn_tri_atis', name:'TRI ATIS', frequency_mhz:118.25, tone_type:'none', enabled:true, mode:'AM', priority:20, lat:36.475209, lon:-82.409200, address:'Tri-Cities Airport (KTRI) ATIS' },
+    { id:'tn_tri_tower', name:'TRI Tower', frequency_mhz:119.5, tone_type:'none', enabled:true, mode:'AM', priority:21, lat:36.475209, lon:-82.407415, address:'Tri-Cities Airport (KTRI) Tower' },
+    { id:'tn_tri_ground', name:'TRI Ground', frequency_mhz:121.7, tone_type:'none', enabled:true, mode:'AM', priority:22, lat:36.473700, lon:-82.407415, address:'Tri-Cities Airport (KTRI) Ground' },
+    { id:'tn_tri_approach', name:'TRI Approach', frequency_mhz:134.425, tone_type:'none', enabled:true, mode:'AM', priority:23, lat:36.476700, lon:-82.405700, address:'Tri-Cities Airport (KTRI) Approach 047-227' },
+    { id:'tn_0a9_ctaf', name:'0A9 CTAF', frequency_mhz:123.0, tone_type:'none', enabled:true, mode:'AM', priority:24, lat:36.371558, lon:-82.172724, address:'William B Greene Jr Regional (0A9) CTAF/UNICOM' },
+    { id:'tn_0a9_awos', name:'0A9 AWOS', frequency_mhz:135.675, tone_type:'none', enabled:true, mode:'AM', priority:25, lat:36.372800, lon:-82.171200, address:'William B Greene Jr Regional (0A9) AWOS-3PT' },
   ]);
   $('addServer').onclick = () => { cfg.servers = cfg.servers || []; cfg.servers.push({ id: 'primary', port: 5000, feeds: [] }); renderSetup(); queueSave(); };
   $('addSystem').onclick = () => { cfg.systems = cfg.systems || []; cfg.systems.push({ protocol: 'dmr', kind: 'conventional' }); renderSetup(); queueSave(); };
@@ -596,11 +789,11 @@ function wire() {
 
 function initialView() {
   const hash = (location.hash || '').replace(/^#/, '').toLowerCase();
-  if (hash === 'about' || hash === 'setup' || hash === 'live') return hash;
+  if (hash === 'about' || hash === 'setup' || hash === 'live' || hash === 'dashboard') return hash;
   const q = new URLSearchParams(location.search).get('view');
-  if (q === 'about' || q === 'setup' || q === 'live') return q;
+  if (q === 'about' || q === 'setup' || q === 'live' || q === 'dashboard') return q;
   const saved = localStorage.getItem(VIEW_KEY);
-  if (saved === 'about' || saved === 'setup' || saved === 'live') return saved;
+  if (saved === 'about' || saved === 'setup' || saved === 'live' || saved === 'dashboard') return saved;
   return 'live';
 }
 

@@ -41,6 +41,9 @@ class RtlSdrTuner(
     }
 
     override fun sampleRateHz(): Double = SAMPLE_RATE.toDouble()
+    override fun liveMsps(): Double = liveMsps
+    override fun rateMsps(): Double = SAMPLE_RATE / 1e6
+    override fun queueDepth(): Int = ready.size
     override fun iqSource(): String {
         val live = liveMsps
         return if (streaming && live > 0.0) "$status · ${"%.2f".format(live)} live" else status

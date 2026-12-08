@@ -95,6 +95,8 @@ class ConsoleServer(
         return when {
             path == "/api/status" && session.method == Method.GET ->
                 jsonOk(engine.snapshot())
+            path == "/api/audio" && session.method == Method.GET ->
+                jsonOk(engine.audioSnapshot())
             path == "/api/config" && session.method == Method.GET ->
                 jsonOk(store.publicView())
             path == "/api/config" && session.method == Method.POST -> {
@@ -182,7 +184,16 @@ class ConsoleServer(
                 safe.endsWith(".svg") -> "image/svg+xml"
                 else -> "application/octet-stream"
             }
-            newFixedLengthResponse(Response.Status.OK, mime, ByteArrayInputStream(bytes), bytes.size.toLong())
+            val resp = newFixedLengthResponse(
+                Response.Status.OK,
+                mime,
+                ByteArrayInputStream(bytes),
+                bytes.size.toLong(),
+            )
+            // Live console changes often; browsers were keeping a stale app.js across APK installs.
+            resp.addHeader("Cache-Control", "no-store, no-cache, must-revalidate")
+            resp.addHeader("Pragma", "no-cache")
+            resp
         } catch (_: Exception) {
             newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "missing $safe")
         }
@@ -190,7 +201,9 @@ class ConsoleServer(
 
     private inline fun <reified T> jsonOk(value: T): Response {
         val body = json.encodeToString(value)
-        return newFixedLengthResponse(Response.Status.OK, "application/json", body)
+        val resp = newFixedLengthResponse(Response.Status.OK, "application/json", body)
+        resp.addHeader("Cache-Control", "no-store")
+        return resp
     }
 
     companion object {

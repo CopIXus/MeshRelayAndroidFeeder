@@ -8,6 +8,7 @@ import us.copix.meshrelay.feeder.config.FeederConfig
 import us.copix.meshrelay.feeder.config.RadioSystem
 import us.copix.meshrelay.feeder.config.UsbDeviceInfo
 import us.copix.meshrelay.feeder.config.receiveMhz
+import us.copix.meshrelay.feeder.config.receiveMhzList
 
 class PlannerTest {
     @Test
@@ -60,6 +61,34 @@ class PlannerTest {
         val a = Planner.plan(cfg, usb)
         val rx = a.receivers.first { it.status == "In use" }
         assertTrue(kotlin.math.abs(rx.centerMhz - 155.415) < 1.0)
+        assertEquals(listOf("city_police", "city_fire"), rx.channelIds)
+    }
+
+    @Test
+    fun digitalDualSitePacksBothPatyAndMilligan() {
+        // Linux SDRTrunk playlist: Paty 155.415 + Milligan 155.685, center ~155.55.
+        val cfg = FeederConfig(
+            channels = listOf(
+                Channel(id = "city_police", name = "City Police", frequencyMhz = 155.415, digital = true, systemId = "elizabethton", enabled = true),
+                Channel(id = "city_fire", name = "City Fire", frequencyMhz = 155.415, digital = true, systemId = "elizabethton", enabled = true),
+            ),
+            systems = listOf(
+                RadioSystem(
+                    id = "elizabethton",
+                    name = "Elizabethton DMR",
+                    protocol = "dmr",
+                    frequenciesMhz = listOf(155.415, 155.685),
+                ),
+            ),
+        )
+        assertEquals(listOf(155.415, 155.685), cfg.channels[0].receiveMhzList(cfg))
+        assertEquals(155.415, cfg.channels[0].receiveMhz(cfg), 0.0001)
+        val usb = listOf(UsbDeviceInfo(id = "0", name = "RTL", serial = "s0", profile = "rtlsdr"))
+        val a = Planner.plan(cfg, usb)
+        val rx = a.receivers.first { it.status == "In use" }
+        assertTrue("center should sit near dual-site mid", kotlin.math.abs(rx.centerMhz - 155.55) < 0.5)
+        assertTrue(Planner.freqFits(Profiles.RTLSDR, rx.centerMhz, 155.415))
+        assertTrue(Planner.freqFits(Profiles.RTLSDR, rx.centerMhz, 155.685))
         assertEquals(listOf("city_police", "city_fire"), rx.channelIds)
     }
 

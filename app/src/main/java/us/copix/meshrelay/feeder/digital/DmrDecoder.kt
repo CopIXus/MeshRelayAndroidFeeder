@@ -21,7 +21,7 @@ class DmrDecoder {
             val sync = rows.any { it.sync }
             val voiced = rows.filter { it.talkgroup > 0 && (it.pcm.isNotEmpty() || it.encrypted) }
             if (!sync && voiced.isEmpty()) {
-                return idle("DMR idle")
+                return idle("DMR idle", stats())
             }
             val calls = voiced.map { row ->
                 DmrCall(
@@ -48,6 +48,7 @@ class DmrDecoder {
                 channelEnergy = if (sync || calls.isNotEmpty()) 1.0 else 0.0,
                 detail = detail + if (unrouted) " (unrouted TG)" else "",
                 sync = sync || calls.isNotEmpty(),
+                counters = stats(),
             )
         } catch (_: UnsatisfiedLinkError) {
             // Host tests: sync-only Kotlin fallback
@@ -61,13 +62,32 @@ class DmrDecoder {
         }
     }
 
-    private fun idle(detail: String) = DmrScanResult(detail = detail)
+    fun stats(): DmrCounters {
+        return try {
+            val raw = nativeStats() ?: return DmrCounters()
+            DmrCounters(
+                syncCount = raw.getOrElse(0) { 0 }.toLong(),
+                lcHits = raw.getOrElse(1) { 0 }.toLong(),
+                voiceErrs = raw.getOrElse(2) { 0 }.toLong(),
+                sliceRejects = raw.getOrElse(3) { 0 }.toLong(),
+            )
+        } catch (_: UnsatisfiedLinkError) {
+            DmrCounters()
+        } catch (_: Exception) {
+            DmrCounters()
+        }
+    }
+
+    private fun idle(detail: String, counters: DmrCounters = DmrCounters()) =
+        DmrScanResult(detail = detail, counters = counters)
 
     private external fun nativeProcess(
         iq: FloatArray,
         sampleRate: Double,
         offsetHz: Double,
     ): Array<Any>?
+
+    private external fun nativeStats(): IntArray?
 
     companion object {
         private val fallbackSync = DmrSync()
@@ -136,11 +156,19 @@ internal fun routeMatches(routeTalkgroup: String, decodedTalkgroup: Int): Boolea
     return talkgroupKey(routeTalkgroup) == decodedTalkgroup.toString()
 }
 
+data class DmrCounters(
+    val syncCount: Long = 0,
+    val lcHits: Long = 0,
+    val voiceErrs: Long = 0,
+    val sliceRejects: Long = 0,
+)
+
 data class DmrScanResult(
     val calls: List<DmrCall> = emptyList(),
     val channelEnergy: Double = 0.0,
     val detail: String = "",
     val sync: Boolean = false,
+    val counters: DmrCounters = DmrCounters(),
 )
 
 /** Host-only sync detector when JNI is unavailable. */

@@ -15,6 +15,21 @@ data class StatusSnapshot(
     val system: SystemStatus = SystemStatus(),
     val assignment: Assignment? = null,
     val paused: Boolean = false,
+    val audio: AudioDebug = AudioDebug(),
+    val tak: TakStatus = TakStatus(),
+)
+
+@Serializable
+data class TakStatus(
+    val enabled: Boolean = false,
+    val online: Boolean = false,
+    val host: String = "",
+    val sent: Long = 0,
+    val detail: String = "",
+    @SerialName("allowlist_count") val allowlistCount: Int = 0,
+    /** 1 when a TAK target is configured and reachable; 0 otherwise. */
+    val connected: Int = 0,
+    val configured: Int = 0,
 )
 
 @Serializable
@@ -24,6 +39,7 @@ data class ChannelStatus(
     val enabled: Boolean = false,
     val digital: Boolean = false,
     @SerialName("frequency_mhz") val frequencyMhz: Double = 0.0,
+    @SerialName("receive_mhz") val receiveMhz: Double = 0.0,
     @SerialName("tone_open") val toneOpen: Boolean = false,
     @SerialName("last_heard_at") val lastHeardAt: Long = 0L,
     @SerialName("last_heard_age_ms") val lastHeardAgeMs: Long = -1,
@@ -39,6 +55,13 @@ data class ChannelStatus(
     /** FM noise above the voice band (1.0 = 5 kHz); low means a carrier is present. */
     @SerialName("squelch_noise") val squelchNoise: Double = -1.0,
     val carrier: Boolean = false,
+    /** Why this channel is idle, gated, or sending. */
+    val stage: String = "idle",
+    @SerialName("stage_detail") val stageDetail: String = "",
+    @SerialName("last_talkgroup") val lastTalkgroup: String = "",
+    @SerialName("digital_sync") val digitalSync: Boolean = false,
+    val unrouted: Boolean = false,
+    val encrypted: Boolean = false,
 )
 
 @Serializable
@@ -61,6 +84,23 @@ data class DigitalStatus(
     @SerialName("last_talkgroup") val lastTalkgroup: String = "",
     @SerialName("last_channel_id") val lastChannelId: String = "",
     @SerialName("channel_energy") val channelEnergy: Double = 0.0,
+    val repeaters: List<DigitalRepeaterStatus> = emptyList(),
+)
+
+@Serializable
+data class DigitalRepeaterStatus(
+    val key: String = "",
+    @SerialName("receive_mhz") val receiveMhz: Double = 0.0,
+    @SerialName("offset_hz") val offsetHz: Double = 0.0,
+    val sync: Boolean = false,
+    val detail: String = "",
+    @SerialName("last_talkgroup") val lastTalkgroup: String = "",
+    @SerialName("sync_count") val syncCount: Long = 0,
+    @SerialName("lc_hits") val lcHits: Long = 0,
+    @SerialName("voice_errs") val voiceErrs: Long = 0,
+    @SerialName("slice_rejects") val sliceRejects: Long = 0,
+    @SerialName("decode_us") val decodeUs: Long = 0,
+    @SerialName("channel_energy") val channelEnergy: Double = 0.0,
 )
 
 @Serializable
@@ -72,9 +112,13 @@ data class ReceiverStatus(
     @SerialName("center_mhz") val centerMhz: Double = 0.0,
     @SerialName("channel_count") val channelCount: Int = 0,
     @SerialName("sample_drops") val sampleDrops: Long = 0,
+    @SerialName("drops_per_sec") val dropsPerSec: Double = 0.0,
     @SerialName("usb_frames") val usbFrames: Long = 0,
     @SerialName("sim_fallbacks") val simFallbacks: Long = 0,
     @SerialName("iq_source") val iqSource: String = "",
+    @SerialName("live_msps") val liveMsps: Double = 0.0,
+    @SerialName("rate_msps") val rateMsps: Double = 0.0,
+    @SerialName("queue_depth") val queueDepth: Int = 0,
     val serial: String = "",
 )
 
@@ -85,8 +129,11 @@ data class UsbDeviceInfo(
     val serial: String = "",
     val vendorId: Int = 0,
     val productId: Int = 0,
+    @SerialName("vendor_hex") val vendorHex: String = "",
+    @SerialName("product_hex") val productHex: String = "",
     val profile: String = "rtlsdr",
     val supported: Boolean = true,
+    @SerialName("has_permission") val hasPermission: Boolean = false,
 )
 
 @Serializable
@@ -104,4 +151,64 @@ data class SystemStatus(
     @SerialName("transmit_capable") val transmitCapable: Boolean = false,
     val receiveOnly: Boolean = true,
     @SerialName("debug_note") val debugNote: String = "",
+    @SerialName("cpu_pct") val cpuPct: Double = -1.0,
+    @SerialName("ram_used_mb") val ramUsedMb: Long = -1,
+    @SerialName("ram_avail_mb") val ramAvailMb: Long = -1,
+    @SerialName("tick_budget_us") val tickBudgetUs: Long = 60_000,
+    @SerialName("tick_used_us") val tickUsedUs: Long = 0,
+    @SerialName("tick_used_pct") val tickUsedPct: Double = 0.0,
+)
+
+/** Live audio decision trail for #live and GET /api/audio. */
+@Serializable
+data class AudioDebug(
+    val channels: List<AudioChannelStage> = emptyList(),
+    val events: List<AudioEvent> = emptyList(),
+    val repeaters: List<DigitalRepeaterStatus> = emptyList(),
+    val phone: PhoneStats = PhoneStats(),
+    val receivers: List<ReceiverStatus> = emptyList(),
+    val usb: List<UsbDeviceInfo> = emptyList(),
+)
+
+@Serializable
+data class AudioChannelStage(
+    val id: String = "",
+    val name: String = "",
+    val digital: Boolean = false,
+    @SerialName("receive_mhz") val receiveMhz: Double = 0.0,
+    val stage: String = "idle",
+    val detail: String = "",
+    @SerialName("tone_open") val toneOpen: Boolean = false,
+    val carrier: Boolean = false,
+    @SerialName("squelch_noise") val squelchNoise: Double = -1.0,
+    @SerialName("last_talkgroup") val lastTalkgroup: String = "",
+    @SerialName("digital_sync") val digitalSync: Boolean = false,
+    val unrouted: Boolean = false,
+    val encrypted: Boolean = false,
+    @SerialName("session_online") val sessionOnline: Boolean = false,
+    @SerialName("session_error") val sessionError: String = "",
+    @SerialName("frames_sent") val framesSent: Long = 0,
+    @SerialName("frames_dropped") val framesDropped: Long = 0,
+    @SerialName("last_sent_age_ms") val lastSentAgeMs: Long = -1,
+)
+
+@Serializable
+data class AudioEvent(
+    val at: Long = 0L,
+    val channel: String = "",
+    val kind: String = "",
+    val message: String = "",
+)
+
+@Serializable
+data class PhoneStats(
+    @SerialName("cpu_pct") val cpuPct: Double = -1.0,
+    @SerialName("ram_used_mb") val ramUsedMb: Long = -1,
+    @SerialName("ram_avail_mb") val ramAvailMb: Long = -1,
+    @SerialName("thermal_status") val thermalStatus: String = "normal",
+    @SerialName("tick_budget_us") val tickBudgetUs: Long = 60_000,
+    @SerialName("tick_used_us") val tickUsedUs: Long = 0,
+    @SerialName("tick_used_pct") val tickUsedPct: Double = 0.0,
+    @SerialName("battery_pct") val batteryPct: Int = -1,
+    @SerialName("battery_charging") val batteryCharging: Boolean = false,
 )

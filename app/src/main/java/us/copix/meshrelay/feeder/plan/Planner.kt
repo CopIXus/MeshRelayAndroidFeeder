@@ -5,6 +5,7 @@ import us.copix.meshrelay.feeder.config.Channel
 import us.copix.meshrelay.feeder.config.FeederConfig
 import us.copix.meshrelay.feeder.config.UsbDeviceInfo
 import us.copix.meshrelay.feeder.config.receiveMhz
+import us.copix.meshrelay.feeder.config.receiveMhzList
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -84,21 +85,29 @@ object Planner {
         val channelOut = mutableMapOf<String, ChannelOut>()
         val usedIds = mutableSetOf<String>()
 
-        // Prefer locked sticks first.
+        // Prefer locked sticks first — digital channels need every system site in-band.
         for (stick in sticks.filter { it.locked && it.lockedCenter > 0 }) {
-            val fitted = remaining.filter { freqFits(stick.profile, stick.lockedCenter, it.receiveMhz(config)) }
+            val fitted = remaining.filter { ch ->
+                ch.receiveMhzList(config).all { freqFits(stick.profile, stick.lockedCenter, it) }
+            }
             if (fitted.isEmpty()) continue
             place(config, stick, stick.lockedCenter, fitted, used, channelOut, usedIds)
             remaining.removeAll(fitted)
         }
 
-        // Pack widest sticks first on remaining frequencies.
+        // Pack widest sticks first on remaining frequencies (expand digital to all sites).
         for (stick in sticks.filter { it.id !in usedIds }) {
             if (remaining.isEmpty()) break
-            val pack = bestPack(stick.profile, remaining.map { it.receiveMhz(config) }) ?: continue
+            val packFreqs = remaining.flatMap { it.receiveMhzList(config) }
+            val pack = bestPack(stick.profile, packFreqs) ?: continue
             val fitted = remaining.filter { ch ->
-                val mhz = ch.receiveMhz(config)
-                mhz in pack.freqs || pack.freqs.any { f -> abs(f - mhz) < 1e-6 }
+                ch.receiveMhzList(config).all { mhz ->
+                    pack.freqs.any { f -> abs(f - mhz) < 1e-6 } ||
+                        freqFits(stick.profile, pack.center, mhz)
+                }
+            }.filter { ch ->
+                // Only claim a channel when every one of its sites is in this pack's RF window.
+                ch.receiveMhzList(config).all { freqFits(stick.profile, pack.center, it) }
             }
             if (fitted.isEmpty()) continue
             place(config, stick, pack.center, fitted, used, channelOut, usedIds)
@@ -117,11 +126,19 @@ object Planner {
         }
 
         val waiting = remaining.map { ch ->
-            val need = suggestProfile(ch.receiveMhz(config), remaining.map { it.receiveMhz(config) })
+            val sites = ch.receiveMhzList(config)
+            val anchor = sites.firstOrNull() ?: 0.0
+            // Only cluster nearby leftovers for the suggestion — do not mix airband
+            // (~120 MHz) with leftover VHF LMR (~155 MHz) into a fake R2 ask.
+            val nearby = remaining.flatMap { it.receiveMhzList(config) }
+                .filter { abs(it - anchor) <= 5.0 }
+            val need = suggestProfile(anchor, nearby.ifEmpty { sites })
             ChannelOut(
                 channelId = ch.id,
                 status = "Needs another ${Profiles.label(need)}",
-                reason = "%.4f MHz does not fit attached sticks".format(ch.receiveMhz(config)),
+                reason = "%s does not fit attached sticks".format(
+                    sites.joinToString("+") { "%.4f".format(it) } + " MHz",
+                ),
                 neededProfile = need.name,
             )
         }
@@ -155,7 +172,7 @@ object Planner {
         usedIds: MutableSet<String>,
     ) {
         usedIds += stick.id
-        val freqs = channels.map { it.receiveMhz(config) }
+        val freqs = channels.flatMap { it.receiveMhzList(config) }.distinct()
         val span = if (freqs.isEmpty()) 0.0 else freqs.maxOrNull()!! - freqs.minOrNull()!!
         used += ReceiverOut(
             receiverId = stick.id,

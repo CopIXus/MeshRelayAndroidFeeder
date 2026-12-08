@@ -13,6 +13,8 @@ class DmrRoutingTest {
         assertTrue(routeMatches("tg 4", 4))
         assertFalse(routeMatches("4", 1))
         assertFalse(routeMatches("TG1", 0))
+        assertEquals("1", talkgroupKey("TG1"))
+        assertEquals("4", talkgroupKey("talkgroup 4"))
     }
 
     @Test

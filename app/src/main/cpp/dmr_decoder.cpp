@@ -35,6 +35,7 @@
 
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -210,20 +211,30 @@ bool fixBySyndrome(uint8_t* d, int n, const int* bitForSyndrome, int syndromes) 
     return true;
 }
 
-bool fixHamming16114(uint8_t* d) {
+/** Hamming(16,11,4) syndrome; 0 means the row is already a codeword. */
+int hamming16114Syndrome(const uint8_t* d) {
     uint8_t c0 = d[0] ^ d[1] ^ d[2] ^ d[3] ^ d[5] ^ d[7] ^ d[8];
     uint8_t c1 = d[1] ^ d[2] ^ d[3] ^ d[4] ^ d[6] ^ d[8] ^ d[9];
     uint8_t c2 = d[2] ^ d[3] ^ d[4] ^ d[5] ^ d[7] ^ d[9] ^ d[10];
     uint8_t c3 = d[0] ^ d[1] ^ d[2] ^ d[4] ^ d[6] ^ d[7] ^ d[10];
     uint8_t c4 = d[0] ^ d[2] ^ d[5] ^ d[6] ^ d[8] ^ d[9] ^ d[10];
-    int n = (c0 != d[11]) | ((c1 != d[12]) << 1) | ((c2 != d[13]) << 2) |
-            ((c3 != d[14]) << 3) | ((c4 != d[15]) << 4);
-    // Syndrome -> bit. -1 is not a single-bit error.
-    static const int kBit[32] = {
-        -1, 11, 12, -1, 13, -1, -1, 3, 14, -1, -1, 1, -1, 7, 4, -1,
-        15, -1, -1, 8, -1, 5, 9, -1, -1, 0, 6, -1, 10, -1, -1, 2,
-    };
-    return fixBySyndrome(d, n, kBit, 32);
+    return (c0 != d[11]) | ((c1 != d[12]) << 1) | ((c2 != d[13]) << 2) |
+           ((c3 != d[14]) << 3) | ((c4 != d[15]) << 4);
+}
+
+/**
+ * Correct one Hamming(16,11,4) row the MMDVM / GopherTrunk way: trial-flip
+ * until the syndrome clears. The old syndrome→bit table could flip the wrong
+ * bit and still return success, which made every embedded LC checksum fail.
+ */
+bool fixHamming16114(uint8_t* d) {
+    if (hamming16114Syndrome(d) == 0) return true;
+    for (int bit = 0; bit < 16; ++bit) {
+        d[bit] ^= 1;
+        if (hamming16114Syndrome(d) == 0) return true;
+        d[bit] ^= 1;
+    }
+    return false;
 }
 
 bool fixHamming1511(uint8_t* d) {
@@ -272,34 +283,43 @@ void correctBptc(uint8_t* deint) {
 }
 
 /**
- * Embedded LC: 128 bits from bursts B..E fill an 8 x 16 matrix column by column.
- * Rows 0-6 are Hamming(16,11,4), row 7 is column parity. Data: 11 bits from rows 0-1,
- * 10 bits from rows 2-6; column 10 of rows 2-6 carries the 5-bit checksum
- * (sum of the 9 LC bytes mod 31).
+ * Embedded LC (ETSI / MMDVM CDMREmbeddedData): deinterleave 128 on-air bits with
+ * b += 16, wrap b -= 127; Hamming(16,11,4) on rows 0-6; even column parity on
+ * row 7; 72 LC bits from rows 0-6 (col 10 of rows 2-6 is the 5-bit checksum).
  */
 bool decodeEmbeddedLc(const uint8_t raw[128], LinkControl& out) {
-    uint8_t m[8][16];
-    for (int a = 0; a < 128; ++a) m[a % 8][a / 8] = raw[a] & 1;
-
-    auto extract = [&](uint8_t lc[9]) {
-        uint8_t bits[72];
-        int p = 0;
-        for (int r = 0; r < 7; ++r) {
-            int n = (r < 2) ? 11 : 10;
-            for (int col = 0; col < n; ++col) bits[p++] = m[r][col];
-        }
-        bitsToBytes(bits, 9, lc);
-        int cs = (m[2][10] << 4) | (m[3][10] << 3) | (m[4][10] << 2) | (m[5][10] << 1) | m[6][10];
-        int sum = 0;
-        for (int i = 0; i < 9; ++i) sum += lc[i];
-        return (sum % 31) == cs;
-    };
+    uint8_t data[128];
+    int b = 0;
+    for (int a = 0; a < 128; ++a) {
+        data[b] = raw[a] & 1;
+        b += 16;
+        if (b > 127) b -= 127;
+    }
 
     for (int r = 0; r < 7; ++r) {
-        if (!fixHamming16114(m[r])) return false;
+        if (!fixHamming16114(data + r * 16)) return false;
+    }
+    for (int c = 0; c < 16; ++c) {
+        uint8_t par = 0;
+        for (int r = 0; r < 8; ++r) par ^= data[c + r * 16];
+        if (par != 0) return false;
+    }
+
+    // Same ranges as MMDVM embLCRanges: rows 0-1 cols 0-10, rows 2-6 cols 0-9.
+    static const int kRanges[7][2] = {
+        {0, 11}, {16, 27}, {32, 42}, {48, 58}, {64, 74}, {80, 90}, {96, 106},
+    };
+    uint8_t bits[72];
+    int p = 0;
+    for (const auto& rg : kRanges) {
+        for (int a = rg[0]; a < rg[1]; ++a) bits[p++] = data[a];
     }
     uint8_t lc[9];
-    if (!extract(lc)) return false;
+    bitsToBytes(bits, 9, lc);
+    int cs = (data[42] << 4) | (data[58] << 3) | (data[74] << 2) | (data[90] << 1) | data[106];
+    int sum = 0;
+    for (int i = 0; i < 9; ++i) sum += lc[i];
+    if ((sum % 31) != cs) return false;
     return parseLc(lc, out);
 }
 
@@ -549,6 +569,10 @@ struct BurstEvent {
 class DmrDecoder {
 public:
     std::mutex mu;
+    int64_t syncCount = 0;
+    int64_t lcHits = 0;
+    int64_t voiceErrsTotal = 0;
+    int64_t sliceRejects = 0;
 
     void process(const float* iq, int floats, double fs, double offsetHz) {
         if (!(fs > 0.0)) return;
@@ -674,6 +698,7 @@ private:
 
     void onSync(int64_t ref, int patternIdx, float hi, float lo) {
         const SyncPattern& pat = kPatterns[patternIdx];
+        syncCount++;
         lastSync_ = ref;
         float mid = 0.5f * (hi + lo);
         float half = 0.5f * (hi - lo);
@@ -750,7 +775,10 @@ private:
             errSum += std::fabs((at(idx) - mid) / half - kLevel[d]);
         }
         // Predicted bursts are scheduled blind; noise after an unkey slices with large error.
-        if (ev.burst > 0 && errSum / 132.0f > kMaxSliceError) return;
+        if (ev.burst > 0 && errSum / 132.0f > kMaxSliceError) {
+            sliceRejects++;
+            return;
+        }
         if (ev.burst < 0) {
             handleData(st, bits, ev.ref);
         } else {
@@ -784,6 +812,7 @@ private:
         st.radioId = lc.source;
         st.lcKnown = true;
         st.lcPrivacy = lc.privacy;
+        lcHits++;
     }
 
     void handleData(SlotState& st, const uint8_t bits[264], int64_t ref) {
@@ -856,27 +885,36 @@ private:
 
         static const int kExpectedLcss[6] = {-1, 1, 3, 3, 2, -1};
         int expected = kExpectedLcss[burst];
-        bool valid = expected >= 0 ? (lcss == expected) : (st.cc >= 0 && cc == st.cc);
+        bool lcssOk = expected < 0 || lcss == expected;
+        // One flipped LCSS bit used to wipe the whole EMB assembly. Once the
+        // voice burst train is scheduled from sync, trust the burst index and
+        // keep collecting fragments; still prefer a matching LCSS when present.
+        bool inTrain = burst >= 1 && burst <= 4;
 
         if (pi) st.rawPiSet++; else st.rawPiClear++;
-        if (valid) {
+        if (lcssOk || (inTrain && st.cc >= 0 && cc == st.cc)) {
+            st.cc = cc;
+            if (pi) st.piSet++; else st.piClear++;
+        } else if (inTrain && st.cc < 0) {
             st.cc = cc;
             if (pi) st.piSet++; else st.piClear++;
         }
 
-        if (burst == 1 && lcss == 1) {
+        if (burst == 1 && (lcss == 1 || lcssOk || inTrain)) {
             std::memcpy(st.emb, frag, 32);
             st.embBits = 32;
-        } else if ((burst == 2 || burst == 3) && lcss == 3 && st.embBits == 32 * (burst - 1)) {
+        } else if (burst >= 2 && burst <= 3 && st.embBits == 32 * (burst - 1)) {
             std::memcpy(st.emb + st.embBits, frag, 32);
             st.embBits += 32;
-        } else if (burst == 4 && lcss == 2 && st.embBits == 96) {
+        } else if (burst == 4 && st.embBits == 96) {
             std::memcpy(st.emb + 96, frag, 32);
             st.embBits = 0;
             LinkControl lc;
             if (decodeEmbeddedLc(st.emb, lc)) applyLc(st, lc);
-        } else if (burst <= 4) {
-            st.embBits = 0;
+        } else if (burst == 1) {
+            // Late/odd B: restart rather than append onto a stale fragment.
+            std::memcpy(st.emb, frag, 32);
+            st.embBits = 32;
         }
     }
 
@@ -890,6 +928,7 @@ private:
         mbe_processAmbe3600x2450Framef(out8k, &errs, &errs2, errStr, fr, ambeD,
                                        &st.cur, &st.prev, &st.prevEnh, 3);
         st.voiceErrs += errs2;
+        voiceErrsTotal += errs2;
         st.pcm.reserve(st.pcm.size() + 320);
         float last = st.lastSample;
         for (int i = 0; i < 160; ++i) {
@@ -973,6 +1012,22 @@ extern "C" JNIEXPORT jobjectArray JNICALL
 Java_us_copix_meshrelay_feeder_digital_DmrDecoder_nativeProcess(
         JNIEnv* env, jobject thiz, jfloatArray iq, jdouble sampleRate, jdouble offsetHz) {
     return runDecoder(env, gDecoders.get(env, thiz), iq, sampleRate, offsetHz);
+}
+
+extern "C" JNIEXPORT jintArray JNICALL
+Java_us_copix_meshrelay_feeder_digital_DmrDecoder_nativeStats(JNIEnv* env, jobject thiz) {
+    DmrDecoder* dec = gDecoders.get(env, thiz);
+    jint vals[4] = {0, 0, 0, 0};
+    if (dec) {
+        std::lock_guard<std::mutex> lock(dec->mu);
+        vals[0] = static_cast<jint>(std::min<int64_t>(dec->syncCount, INT32_MAX));
+        vals[1] = static_cast<jint>(std::min<int64_t>(dec->lcHits, INT32_MAX));
+        vals[2] = static_cast<jint>(std::min<int64_t>(dec->voiceErrsTotal, INT32_MAX));
+        vals[3] = static_cast<jint>(std::min<int64_t>(dec->sliceRejects, INT32_MAX));
+    }
+    jintArray out = env->NewIntArray(4);
+    env->SetIntArrayRegion(out, 0, 4, vals);
+    return out;
 }
 
 extern "C" JNIEXPORT jlong JNICALL

@@ -1,10 +1,14 @@
 package us.copix.meshrelay.feeder.service
 
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
 import android.os.Build
+import android.os.PowerManager
+import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -19,17 +23,25 @@ import us.copix.meshrelay.feeder.audio.MdcDecoder
 import us.copix.meshrelay.feeder.audio.MultiChannelNfm
 import us.copix.meshrelay.feeder.audio.OpusEncoder
 import us.copix.meshrelay.feeder.audio.ToneGate
+import us.copix.meshrelay.feeder.config.AudioChannelStage
+import us.copix.meshrelay.feeder.config.AudioDebug
+import us.copix.meshrelay.feeder.config.AudioEvent
 import us.copix.meshrelay.feeder.config.ChannelStatus
 import us.copix.meshrelay.feeder.config.ConfigStore
+import us.copix.meshrelay.feeder.config.DigitalRepeaterStatus
 import us.copix.meshrelay.feeder.config.DigitalStatus
 import us.copix.meshrelay.feeder.config.FeederConfig
+import us.copix.meshrelay.feeder.config.PhoneStats
 import us.copix.meshrelay.feeder.config.ReceiverStatus
 import us.copix.meshrelay.feeder.config.SessionStatus
 import us.copix.meshrelay.feeder.config.StatusSnapshot
 import us.copix.meshrelay.feeder.config.SystemStatus
+import us.copix.meshrelay.feeder.config.TakStatus
 import us.copix.meshrelay.feeder.config.receiveMhz
+import us.copix.meshrelay.feeder.config.receiveMhzList
 import us.copix.meshrelay.feeder.digital.DmrDecoder
 import us.copix.meshrelay.feeder.digital.routeMatches
+import us.copix.meshrelay.feeder.digital.talkgroupKey
 import us.copix.meshrelay.feeder.mrs1.Mrs1Client
 import us.copix.meshrelay.feeder.mrs1.SessionConfig
 import us.copix.meshrelay.feeder.plan.Assignment
@@ -40,10 +52,13 @@ import us.copix.meshrelay.feeder.sdr.SdrFactory
 import us.copix.meshrelay.feeder.sdr.SdrTuner
 import us.copix.meshrelay.feeder.tak.TakClient
 import us.copix.meshrelay.feeder.usb.UsbInventory
+import java.io.RandomAccessFile
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class FeederEngine(private val context: Context) {
     private val store = ConfigStore.get(context)
@@ -64,13 +79,23 @@ class FeederEngine(private val context: Context) {
     private val nfmByReceiver = ConcurrentHashMap<String, Pair<String, MultiChannelNfm>>()
 
     @Volatile private var digitalStatus = DigitalStatus()
+    private val repeaterStatus = ConcurrentHashMap<Long, DigitalRepeaterStatus>()
+    private val audioEvents = ArrayDeque<AudioEvent>()
+    private val audioEventsLock = Any()
+    private val tickUsedUs = AtomicLong(0)
+    private val dropSnapshots = ConcurrentHashMap<String, Pair<Long, Long>>()
     private var usbReceiver: android.content.BroadcastReceiver? = null
+    private var lastCpuSampleAt = 0L
+    private var lastCpuProc = 0L
+    private var lastCpuTotal = 0L
+    @Volatile private var lastCpuPct = -1.0
 
     data class ChannelRuntime(
         val id: String,
         val name: String,
         val digital: Boolean,
         val frequencyMhz: Double,
+        val mode: String = "NFM",
         val gate: ToneGate?,
         val mdc: MdcDecoder?,
         val encoder: OpusEncoder,
@@ -88,6 +113,12 @@ class FeederEngine(private val context: Context) {
         var gapMaxMs: Long = 0,
         var lastAudioAt: Long = 0,
         var lastSentAt: Long = 0L,
+        var stage: String = "idle",
+        var stageDetail: String = "",
+        var lastTalkgroup: String = "",
+        var digitalSync: Boolean = false,
+        var unrouted: Boolean = false,
+        var encrypted: Boolean = false,
     ) {
         /** Chronological 10-minute bins (oldest first). Pads with zeros until history fills. */
         fun orderedTraffic(): List<Int> = traffic.toList()
@@ -154,45 +185,7 @@ class FeederEngine(private val context: Context) {
             Log.w(TAG, "usb listAll failed", e)
             emptyList()
         }
-        val chans = cfg.channels.map { ch ->
-            val rt = channelRuntime[ch.id]
-            val assigned = assignment.channels.find { it.channelId == ch.id }
-            val rxAssign = assignment.receivers.find { it.receiverId == assigned?.receiverId }
-            val halfMhz = (tuners[assigned?.receiverId]?.sampleRateHz() ?: 0.0) / 1e6 * 0.40
-            val rfMhz = ch.receiveMhz(cfg)
-            val outOfBand = rxAssign != null && halfMhz > 0.2 &&
-                kotlin.math.abs(rfMhz - rxAssign.centerMhz) > halfMhz
-            val status = when {
-                !ch.enabled -> "disabled" to ""
-                assigned != null && assigned.receiverId.isBlank() -> assigned.status to "warn"
-                outOfBand -> "Out of band" to "warn"
-                rt?.toneOpen == true -> "Open" to "ok"
-                rt != null && rt.lastHeardAt > 0 -> "Active" to "ok"
-                assigned != null -> "Listening" to "ok"
-                else -> "Listening" to "ok"
-            }
-            ChannelStatus(
-                id = ch.id,
-                name = ch.name,
-                enabled = ch.enabled,
-                digital = ch.digital,
-                frequencyMhz = ch.frequencyMhz,
-                toneOpen = rt?.toneOpen == true,
-                lastHeardAt = rt?.lastHeardAt ?: 0L,
-                lastHeardAgeMs = if (rt != null && rt.lastHeardAt > 0) now - rt.lastHeardAt else -1,
-                calls = rt?.calls ?: 0,
-                airtimeMs = rt?.airtimeMs ?: 0,
-                lastUnitId = rt?.lastUnitId.orEmpty(),
-                receiverId = rt?.receiverId.orEmpty(),
-                status = status.first,
-                statusClass = status.second,
-                quality = rt?.quality ?: "—",
-                traffic = rt?.orderedTraffic() ?: emptyList(),
-                fault = channelFault(ch, assigned, outOfBand),
-                squelchNoise = rt?.gate?.noiseLevel()?.let { Math.round(it * 1000) / 1000.0 } ?: -1.0,
-                carrier = rt?.gate?.carrier() == true,
-            )
-        }
+        val chans = cfg.channels.map { ch -> buildChannelStatus(ch, cfg, now) }
         val sess = sessions.map { (key, c) ->
             val parts = key.split("|")
             SessionStatus(
@@ -206,33 +199,252 @@ class FeederEngine(private val context: Context) {
                 dropped = c.dropped(),
             )
         }
-        val rx = assignment.receivers.map { r ->
-            val t = tuners[r.receiverId]
-            ReceiverStatus(
-                id = r.receiverId,
-                label = r.label.ifBlank { r.receiverId },
-                profile = r.profile,
-                status = r.status,
-                centerMhz = r.centerMhz,
-                channelCount = r.channelIds.size,
-                sampleDrops = t?.sampleDrops ?: 0,
-                usbFrames = t?.usbFrames ?: 0,
-                simFallbacks = t?.simFallbacks ?: 0,
-                iqSource = t?.iqSource().orEmpty(),
-                serial = r.serial,
-            )
-        }
+        val rx = assignment.receivers.map { r -> buildReceiverStatus(r) }
+        val dig = digitalStatus.copy(repeaters = repeaterStatus.values.sortedBy { it.receiveMhz })
+        val sys = systemStatus(cfg, rx)
+        val audio = buildAudioDebug(cfg, chans, rx, usbDevices, dig, sys, now)
+        val takSnap = tak.snapshot()
+        val takConfigured = if (takSnap.enabled && takSnap.host.isNotBlank()) 1 else 0
         return StatusSnapshot(
             startedAt = startedAt,
             channels = chans,
             sessions = sess,
-            digital = digitalStatus,
+            digital = dig,
             receivers = rx,
             usb = usbDevices,
-            system = systemStatus(cfg, rx),
+            system = sys,
             assignment = assignment,
             paused = paused.get(),
+            audio = audio,
+            tak = TakStatus(
+                enabled = takSnap.enabled,
+                online = takSnap.online,
+                host = takSnap.host,
+                sent = takSnap.sent,
+                detail = takSnap.detail,
+                allowlistCount = takSnap.allowlistCount,
+                connected = if (takSnap.online) 1 else 0,
+                configured = takConfigured,
+            ),
         )
+    }
+
+    fun audioSnapshot(): AudioDebug = snapshot().audio
+
+    private fun buildChannelStatus(
+        ch: us.copix.meshrelay.feeder.config.Channel,
+        cfg: FeederConfig,
+        now: Long,
+    ): ChannelStatus {
+        val rt = channelRuntime[ch.id]
+        val assigned = assignment.channels.find { it.channelId == ch.id }
+        val rxAssign = assignment.receivers.find { it.receiverId == assigned?.receiverId }
+        val halfMhz = (tuners[assigned?.receiverId]?.sampleRateHz() ?: 0.0) / 1e6 * 0.40
+        val rfList = ch.receiveMhzList(cfg)
+        val rfMhz = rfList.firstOrNull() ?: ch.receiveMhz(cfg)
+        // Warn if any required site (e.g. Milligan) falls outside the stick window.
+        val outOfBand = rxAssign != null && halfMhz > 0.2 &&
+            rfList.any { kotlin.math.abs(it - rxAssign.centerMhz) > halfMhz }
+        refreshChannelStage(ch, cfg, rt, now)
+        val status = when {
+            !ch.enabled -> "disabled" to ""
+            assigned != null && assigned.receiverId.isBlank() -> assigned.status to "warn"
+            outOfBand -> "Out of band" to "warn"
+            rt?.toneOpen == true -> "Open" to "ok"
+            rt != null && rt.lastHeardAt > 0 -> "Active" to "ok"
+            assigned != null -> "Listening" to "ok"
+            else -> "Listening" to "ok"
+        }
+        return ChannelStatus(
+            id = ch.id,
+            name = ch.name,
+            enabled = ch.enabled,
+            digital = ch.digital,
+            frequencyMhz = ch.frequencyMhz,
+            receiveMhz = rfMhz,
+            toneOpen = rt?.toneOpen == true,
+            lastHeardAt = rt?.lastHeardAt ?: 0L,
+            lastHeardAgeMs = if (rt != null && rt.lastHeardAt > 0) now - rt.lastHeardAt else -1,
+            calls = rt?.calls ?: 0,
+            airtimeMs = rt?.airtimeMs ?: 0,
+            lastUnitId = rt?.lastUnitId.orEmpty(),
+            receiverId = rt?.receiverId.orEmpty(),
+            status = status.first,
+            statusClass = status.second,
+            quality = rt?.quality ?: "—",
+            traffic = rt?.orderedTraffic() ?: emptyList(),
+            fault = channelFault(ch, assigned, outOfBand),
+            squelchNoise = rt?.gate?.noiseLevel()?.let { Math.round(it * 1000) / 1000.0 } ?: -1.0,
+            carrier = rt?.gate?.carrier() == true,
+            stage = rt?.stage ?: "idle",
+            stageDetail = rt?.stageDetail.orEmpty(),
+            lastTalkgroup = rt?.lastTalkgroup.orEmpty(),
+            digitalSync = rt?.digitalSync == true,
+            unrouted = rt?.unrouted == true,
+            encrypted = rt?.encrypted == true,
+        )
+    }
+
+    private fun buildReceiverStatus(r: us.copix.meshrelay.feeder.plan.ReceiverOut): ReceiverStatus {
+        val t = tuners[r.receiverId]
+        val drops = t?.sampleDrops ?: 0L
+        val now = System.currentTimeMillis()
+        val prev = dropSnapshots[r.receiverId]
+        val dps = if (prev != null && now > prev.first) {
+            (drops - prev.second).toDouble() * 1000.0 / (now - prev.first).toDouble()
+        } else {
+            0.0
+        }
+        dropSnapshots[r.receiverId] = now to drops
+        return ReceiverStatus(
+            id = r.receiverId,
+            label = r.label.ifBlank { r.receiverId },
+            profile = r.profile,
+            status = r.status,
+            centerMhz = r.centerMhz,
+            channelCount = r.channelIds.size,
+            sampleDrops = drops,
+            dropsPerSec = Math.round(dps * 10) / 10.0,
+            usbFrames = t?.usbFrames ?: 0,
+            simFallbacks = t?.simFallbacks ?: 0,
+            iqSource = t?.iqSource().orEmpty(),
+            liveMsps = Math.round((t?.liveMsps() ?: 0.0) * 100) / 100.0,
+            rateMsps = Math.round((t?.rateMsps() ?: 0.0) * 100) / 100.0,
+            queueDepth = t?.queueDepth() ?: 0,
+            serial = r.serial,
+        )
+    }
+
+    private fun buildAudioDebug(
+        cfg: FeederConfig,
+        chans: List<ChannelStatus>,
+        rx: List<ReceiverStatus>,
+        usbDevices: List<us.copix.meshrelay.feeder.config.UsbDeviceInfo>,
+        dig: DigitalStatus,
+        sys: SystemStatus,
+        now: Long,
+    ): AudioDebug {
+        val stages = chans.map { c ->
+            val sessFor = sessions.filterKeys { it.contains("|${c.id}|") }.values
+            val online = sessFor.any { it.online() }
+            val err = sessFor.firstOrNull { !it.online() && it.lastError().isNotBlank() }?.lastError().orEmpty()
+            val sent = sessFor.sumOf { it.sent() }
+            val dropped = sessFor.sumOf { it.dropped() }
+            val lastSent = channelRuntime[c.id]?.lastSentAt ?: 0L
+            AudioChannelStage(
+                id = c.id,
+                name = c.name,
+                digital = c.digital,
+                receiveMhz = c.receiveMhz,
+                stage = c.stage,
+                detail = c.stageDetail,
+                toneOpen = c.toneOpen,
+                carrier = c.carrier,
+                squelchNoise = c.squelchNoise,
+                lastTalkgroup = c.lastTalkgroup,
+                digitalSync = c.digitalSync,
+                unrouted = c.unrouted,
+                encrypted = c.encrypted,
+                sessionOnline = online,
+                sessionError = err,
+                framesSent = sent,
+                framesDropped = dropped,
+                lastSentAgeMs = if (lastSent > 0) now - lastSent else -1,
+            )
+        }
+        val events = synchronized(audioEventsLock) { audioEvents.toList().asReversed() }
+        return AudioDebug(
+            channels = stages,
+            events = events,
+            repeaters = dig.repeaters,
+            phone = PhoneStats(
+                cpuPct = sys.cpuPct,
+                ramUsedMb = sys.ramUsedMb,
+                ramAvailMb = sys.ramAvailMb,
+                thermalStatus = sys.thermalStatus,
+                tickBudgetUs = sys.tickBudgetUs,
+                tickUsedUs = sys.tickUsedUs,
+                tickUsedPct = sys.tickUsedPct,
+                batteryPct = sys.batteryPct,
+                batteryCharging = sys.batteryCharging,
+            ),
+            receivers = rx,
+            usb = usbDevices,
+        )
+    }
+
+    private fun refreshChannelStage(
+        ch: us.copix.meshrelay.feeder.config.Channel,
+        cfg: FeederConfig,
+        rt: ChannelRuntime?,
+        now: Long,
+    ) {
+        if (rt == null) return
+        if (!ch.enabled) {
+            setStage(rt, "disabled", "Channel disabled")
+            return
+        }
+        val sess = sessions.entries.firstOrNull { it.key.contains("|${ch.id}|") }?.value
+        val sessNote = when {
+            sess == null -> "no MeshRelay feed"
+            sess.online() -> "session online"
+            else -> "session ${sess.lastError().ifBlank { "offline" }}"
+        }
+        if (ch.digital) {
+            val recent = rt.lastSentAt > 0 && now - rt.lastSentAt < 1500L
+            val stage = when {
+                recent && !rt.encrypted -> "sending"
+                rt.encrypted -> "encrypted"
+                rt.unrouted && rt.lastTalkgroup.isNotBlank() -> "unrouted"
+                rt.digitalSync && rt.lastTalkgroup.isBlank() -> "sync, no talkgroup"
+                rt.digitalSync -> "sync"
+                else -> "idle"
+            }
+            val detail = buildString {
+                append("%.4f MHz".format(ch.receiveMhz(cfg)))
+                if (rt.lastTalkgroup.isNotBlank()) append(" · TG ").append(rt.lastTalkgroup)
+                if (rt.quality.isNotBlank() && rt.quality != "—") append(" · ").append(rt.quality)
+                append(" · ").append(sessNote)
+            }
+            setStage(rt, stage, detail)
+            return
+        }
+        val carrier = rt.gate?.carrier() == true
+        val noise = rt.gate?.noiseLevel()
+        val sending = rt.toneOpen || (rt.lastSentAt > 0 && now - rt.lastSentAt < 1000L)
+        val stage = when {
+            sending -> "sending"
+            carrier -> "carrier, tone closed"
+            else -> "idle"
+        }
+        val detail = buildString {
+            append("%.4f MHz".format(ch.frequencyMhz))
+            if (noise != null && noise >= 0) append(" · noise ").append("%.3f".format(noise))
+            append(" · ").append(sessNote)
+        }
+        setStage(rt, stage, detail)
+    }
+
+    private fun setStage(rt: ChannelRuntime, stage: String, detail: String) {
+        val changed = rt.stage != stage
+        rt.stage = stage
+        rt.stageDetail = detail
+        if (changed) {
+            pushAudioEvent(rt.id, stage, detail)
+        }
+    }
+
+    private fun pushAudioEvent(channel: String, kind: String, message: String) {
+        val event = AudioEvent(
+            at = System.currentTimeMillis(),
+            channel = channel,
+            kind = kind,
+            message = message,
+        )
+        synchronized(audioEventsLock) {
+            audioEvents.addLast(event)
+            while (audioEvents.size > AUDIO_EVENT_LIMIT) audioEvents.removeFirst()
+        }
     }
 
     private fun systemStatus(cfg: FeederConfig, receivers: List<ReceiverStatus>): SystemStatus {
@@ -242,8 +454,17 @@ class FeederEngine(private val context: Context) {
         val charging = bm.isCharging
         val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
         val active = receivers.filter { it.status == "In use" }
+        val usbDenied = try {
+            usb.listAll().filter { it.supported && !it.hasPermission }
+        } catch (_: Exception) {
+            emptyList()
+        }
         val note = when {
+            active.isEmpty() && usbDenied.isNotEmpty() ->
+                "USB permission missing for ${usbDenied.joinToString { "${it.vendorHex}:${it.productHex}" }}"
             active.isEmpty() -> "No SDR in use"
+            usbDenied.isNotEmpty() ->
+                "USB permission missing for ${usbDenied.joinToString { "${it.vendorHex}:${it.productHex}" }}"
             active.any { it.iqSource == "blocked" || it.iqSource.startsWith("airspy-") } ->
                 active.firstOrNull { it.iqSource == "blocked" || it.iqSource.startsWith("airspy-") }?.iqSource
                     ?: "USB tuner is not receiving"
@@ -253,6 +474,9 @@ class FeederEngine(private val context: Context) {
                 "High USB sample drops (${active.sumOf { it.sampleDrops }}) — check OTG power/hub"
             else -> "IQ path ${active.joinToString { it.iqSource.ifBlank { "unknown" } }}"
         }
+        val usedUs = tickUsedUs.get()
+        val tickPct = (usedUs.toDouble() / TICK_BUDGET_US.toDouble() * 100.0).coerceIn(0.0, 999.0)
+        val mem = memoryStats()
         return SystemStatus(
             hostname = Build.MODEL,
             version = BuildConfig.VERSION_NAME,
@@ -261,13 +485,95 @@ class FeederEngine(private val context: Context) {
             consoleUrl = "http://${wifi.ifBlank { "127.0.0.1" }}:8820/",
             batteryCharging = charging,
             batteryPct = pct,
-            thermalStatus = "normal",
+            thermalStatus = thermalStatus(),
             configSource = cfg.configSource,
             configAppliedAt = cfg.configAppliedAt,
             transmitCapable = false,
             receiveOnly = true,
             debugNote = note,
+            cpuPct = sampleCpuPct(),
+            ramUsedMb = mem.first,
+            ramAvailMb = mem.second,
+            tickBudgetUs = TICK_BUDGET_US,
+            tickUsedUs = usedUs,
+            tickUsedPct = Math.round(tickPct * 10) / 10.0,
         )
+    }
+
+    private fun thermalStatus(): String {
+        return try {
+            if (Build.VERSION.SDK_INT < 29) return "unknown"
+            val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+            when (pm.currentThermalStatus) {
+                PowerManager.THERMAL_STATUS_NONE -> "none"
+                PowerManager.THERMAL_STATUS_LIGHT -> "light"
+                PowerManager.THERMAL_STATUS_MODERATE -> "moderate"
+                PowerManager.THERMAL_STATUS_SEVERE -> "severe"
+                PowerManager.THERMAL_STATUS_CRITICAL -> "critical"
+                PowerManager.THERMAL_STATUS_EMERGENCY -> "emergency"
+                PowerManager.THERMAL_STATUS_SHUTDOWN -> "shutdown"
+                else -> "unknown"
+            }
+        } catch (_: Exception) {
+            "unknown"
+        }
+    }
+
+    private fun memoryStats(): Pair<Long, Long> {
+        return try {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val info = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(info)
+            val rt = Runtime.getRuntime()
+            val used = (rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L)
+            val avail = info.availMem / (1024L * 1024L)
+            used to avail
+        } catch (_: Exception) {
+            -1L to -1L
+        }
+    }
+
+    private fun sampleCpuPct(): Double {
+        return try {
+            val now = SystemClock.elapsedRealtime()
+            if (lastCpuSampleAt > 0 && now - lastCpuSampleAt < 800L) return lastCpuPct
+            val proc = readProcStat(Process.myPid())
+            val total = readProcStat(null)
+            if (proc != null && total != null && lastCpuSampleAt > 0 && total > lastCpuTotal && proc >= lastCpuProc) {
+                val dProc = (proc - lastCpuProc).toDouble()
+                val dTotal = (total - lastCpuTotal).toDouble()
+                lastCpuPct = Math.round((dProc / dTotal) * 1000.0) / 10.0
+            }
+            if (proc != null) lastCpuProc = proc
+            if (total != null) lastCpuTotal = total
+            lastCpuSampleAt = now
+            lastCpuPct
+        } catch (_: Exception) {
+            -1.0
+        }
+    }
+
+    /** Sum of jiffies from /proc/[pid]/stat or /proc/stat. */
+    private fun readProcStat(pid: Int?): Long? {
+        return try {
+            if (pid == null) {
+                RandomAccessFile("/proc/stat", "r").use { f ->
+                    val parts = f.readLine().split(Regex("\\s+"))
+                    if (parts.size < 5 || parts[0] != "cpu") return null
+                    parts.drop(1).take(7).sumOf { it.toLongOrNull() ?: 0L }
+                }
+            } else {
+                RandomAccessFile("/proc/$pid/stat", "r").use { f ->
+                    val line = f.readLine()
+                    val close = line.lastIndexOf(')')
+                    val parts = line.substring(close + 1).trim().split(Regex("\\s+"))
+                    // utime + stime (fields 14 and 15, 0-based after comm)
+                    (parts.getOrNull(11)?.toLongOrNull() ?: 0L) + (parts.getOrNull(12)?.toLongOrNull() ?: 0L)
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun ipv4On(vararg nameHints: String): String {
@@ -325,6 +631,7 @@ class FeederEngine(private val context: Context) {
             Log.e(TAG, "session rebuild failed", e)
         }
         dmrByOffset.clear()
+        repeaterStatus.clear()
         digitalStatus = DigitalStatus(
             enabled = cfg.digital.enabled,
             receiving = false,
@@ -430,20 +737,26 @@ class FeederEngine(private val context: Context) {
         channelRuntime.keys.filter { it !in keep }.forEach { channelRuntime.remove(it) }
         for (ch in cfg.channels) {
             val existing = channelRuntime[ch.id]
-            if (existing != null && existing.frequencyMhz == ch.frequencyMhz && existing.digital == ch.digital) {
+            if (existing != null &&
+                existing.frequencyMhz == ch.frequencyMhz &&
+                existing.digital == ch.digital &&
+                existing.mode.equals(ch.mode, ignoreCase = true)
+            ) {
                 existing.receiverId = assignment.channels.find { it.channelId == ch.id }?.receiverId.orEmpty()
                 continue
             }
+            val am = ch.mode.equals("AM", ignoreCase = true)
             val gate = if (!ch.digital) {
-                ToneGate(ch.toneType, ch.toneHz, ch.dcsCode, cfg.opusHz, cfg.prerollMs, cfg.hangMs)
+                ToneGate(ch.toneType, ch.toneHz, ch.dcsCode, cfg.opusHz, cfg.prerollMs, cfg.hangMs, am = am)
             } else null
             channelRuntime[ch.id] = ChannelRuntime(
                 id = ch.id,
                 name = ch.name,
                 digital = ch.digital,
                 frequencyMhz = ch.frequencyMhz,
+                mode = ch.mode.ifBlank { "NFM" },
                 gate = gate,
-                mdc = if (!ch.digital) MdcDecoder(cfg.opusHz) else null,
+                mdc = if (!ch.digital && !am) MdcDecoder(cfg.opusHz) else null,
                 encoder = OpusEncoder(cfg.opusHz),
                 receiverId = assignment.channels.find { it.channelId == ch.id }?.receiverId.orEmpty(),
             )
@@ -540,6 +853,7 @@ class FeederEngine(private val context: Context) {
     private fun tick() {
         val cfg = store.current()
         val now = System.currentTimeMillis()
+        var usedNs = 0L
         for (r in assignment.receivers.filter { it.status == "In use" }) {
             val tuner = tuners[r.receiverId] ?: continue
             val analogChans = cfg.channels.filter {
@@ -548,10 +862,13 @@ class FeederEngine(private val context: Context) {
             val offsets = analogChans.associate { ch ->
                 ch.id to (ch.frequencyMhz - r.centerMhz) * 1e6
             }
-            val key = offsets.entries.sortedBy { it.key }.joinToString("|") { "${it.key}:${"%.1f".format(it.value)}" } + "|${cfg.opusHz}|${tuner.sampleRateHz().toInt()}"
+            val modes = analogChans.associate { ch -> ch.id to ch.mode.ifBlank { "NFM" } }
+            val key = offsets.entries.sortedBy { it.key }.joinToString("|") {
+                "${it.key}:${"%.1f".format(it.value)}:${modes[it.key]}"
+            } + "|${cfg.opusHz}|${tuner.sampleRateHz().toInt()}"
             val multi = if (analogChans.isEmpty()) null else {
                 nfmByReceiver[r.receiverId]?.takeIf { it.first == key }?.second
-                    ?: MultiChannelNfm(tuner.sampleRateHz(), cfg.opusHz, offsets).also {
+                    ?: MultiChannelNfm(tuner.sampleRateHz(), cfg.opusHz, offsets, modes).also {
                         nfmByReceiver[r.receiverId] = key to it
                     }
             }
@@ -563,7 +880,7 @@ class FeederEngine(private val context: Context) {
             // The tuner buffers a gap-free stream; drain everything queued so the
             // channelizer always sees contiguous IQ.
             val started = System.nanoTime()
-            while (System.nanoTime() - started < 60_000_000L) {
+            while (System.nanoTime() - started < TICK_BUDGET_US * 1_000L) {
                 val iq = tuner.readIq(8192)
                 if (iq.size < 4) break
                 try {
@@ -574,16 +891,24 @@ class FeederEngine(private val context: Context) {
                         }
                     }
                     if (digitalChans.isNotEmpty()) {
-                        val groups = digitalChans.groupBy { Math.round(it.receiveMhz(cfg) * 1_000_000.0) }
-                        for ((hz, group) in groups) {
-                            if (hz <= 0L) continue
+                        // Scan every system site (Paty + Milligan), not just the first listed freq.
+                        val byHz = linkedMapOf<Long, MutableSet<String>>()
+                        for (ch in digitalChans) {
+                            for (mhz in ch.receiveMhzList(cfg)) {
+                                val hz = Math.round(mhz * 1_000_000.0)
+                                if (hz <= 0L) continue
+                                byHz.getOrPut(hz) { linkedSetOf() }.add(ch.id)
+                            }
+                        }
+                        for ((hz, ids) in byHz) {
                             handleDigital(
                                 iq,
                                 tuner.sampleRateHz(),
                                 hz - r.centerMhz * 1e6,
+                                hz / 1e6,
                                 cfg,
                                 now,
-                                group.map { it.id }.toSet(),
+                                ids,
                             )
                         }
                     }
@@ -591,7 +916,9 @@ class FeederEngine(private val context: Context) {
                     tuner.recycle(iq)
                 }
             }
+            usedNs += System.nanoTime() - started
         }
+        tickUsedUs.set(usedNs / 1_000L)
 
         sampleTraffic(now)
     }
@@ -656,32 +983,78 @@ class FeederEngine(private val context: Context) {
         iq: FloatArray,
         sampleRate: Double,
         offsetHz: Double,
+        receiveMhz: Double,
         cfg: FeederConfig,
         now: Long,
         channelIds: Set<String>,
     ) {
-        val routes = cfg.digital.routes.map { it.talkgroup to it.channelId }
+        val routes = resolveDigitalRoutes(cfg, channelIds)
         val key = Math.round(offsetHz).toLong()
         val decoder = dmrByOffset.getOrPut(key) { DmrDecoder() }
+        val decodeStarted = System.nanoTime()
         val result = decoder.scanAtOffset(iq, sampleRate, offsetHz, routes)
+        val decodeUs = (System.nanoTime() - decodeStarted) / 1_000L
+        val counters = result.counters
+        val prev = repeaterStatus[key]
+        val hadSync = prev?.sync == true
+        if (result.sync && !hadSync) {
+            pushAudioEvent("", "sync", "%.4f MHz sync".format(receiveMhz))
+        }
+        repeaterStatus[key] = DigitalRepeaterStatus(
+            key = key.toString(),
+            receiveMhz = receiveMhz,
+            offsetHz = offsetHz,
+            sync = result.sync,
+            detail = result.detail,
+            lastTalkgroup = result.calls.firstOrNull()?.talkgroup
+                ?: prev?.lastTalkgroup.orEmpty(),
+            syncCount = counters.syncCount,
+            lcHits = counters.lcHits,
+            voiceErrs = counters.voiceErrs,
+            sliceRejects = counters.sliceRejects,
+            decodeUs = decodeUs,
+            channelEnergy = result.channelEnergy,
+        )
         if (result.sync || result.calls.isNotEmpty() || !digitalStatus.receiving) {
             digitalStatus = digitalStatus.copy(
                 enabled = true,
-                receiving = result.sync,
+                receiving = result.sync || repeaterStatus.values.any { it.sync },
                 detail = result.detail,
                 channelEnergy = result.channelEnergy,
+                lastTalkgroup = result.calls.firstOrNull()?.talkgroup ?: digitalStatus.lastTalkgroup,
             )
         }
         val activeDigitalIds = mutableSetOf<String>()
         for (call in result.calls) {
-            val route = cfg.digital.routes.find { routeMatches(it.talkgroup, call.talkgroup.toIntOrNull() ?: -1) }
-                ?: continue
-            if (route.channelId !in channelIds && channelIds.isNotEmpty()) continue
-            val rt = channelRuntime[route.channelId] ?: continue
-            activeDigitalIds += route.channelId
+            val tg = call.talkgroup.toIntOrNull() ?: -1
+            val routeChannel = routes.firstOrNull { routeMatches(it.first, tg) }?.second
+            if (routeChannel == null) {
+                if (tg > 0) {
+                    var announced = false
+                    for (chId in channelIds) {
+                        val rt = channelRuntime[chId] ?: continue
+                        rt.digitalSync = result.sync
+                        rt.unrouted = true
+                        rt.lastTalkgroup = call.talkgroup
+                        rt.encrypted = call.encrypted
+                        if (!announced && rt.stage != "unrouted") {
+                            pushAudioEvent(chId, "unrouted", "TG ${call.talkgroup} has no route")
+                            announced = true
+                        }
+                    }
+                }
+                continue
+            }
+            if (routeChannel !in channelIds && channelIds.isNotEmpty()) continue
+            val rt = channelRuntime[routeChannel] ?: continue
+            activeDigitalIds += routeChannel
+            rt.unrouted = false
+            rt.digitalSync = true
+            rt.lastTalkgroup = call.talkgroup
+            rt.encrypted = call.encrypted
             digitalStatus = digitalStatus.copy(
                 lastTalkgroup = call.talkgroup,
-                lastChannelId = route.channelId,
+                lastChannelId = routeChannel,
                 receiving = true,
                 detail = result.detail,
             )
@@ -690,28 +1063,63 @@ class FeederEngine(private val context: Context) {
             rt.lastHeardAt = now
             if (call.encrypted || call.pcm.isEmpty()) {
                 rt.quality = "encrypted"
+                if (call.encrypted) pushAudioEvent(routeChannel, "encrypted", "TG ${call.talkgroup} encrypted")
                 continue
             }
-            if (starting) rt.calls++
+            if (starting) {
+                rt.calls++
+                pushAudioEvent(routeChannel, "talkgroup", "TG ${call.talkgroup} clear")
+            }
             rt.lastUnitId = call.radioId
             rt.airtimeMs += (call.pcm.size * 1000L / cfg.opusHz)
             rt.quality = if (call.voiceErrs > call.pcm.size / 320 * 3) "Noisy" else "Clear"
+            val wasSilent = rt.lastSentAt == 0L || now - rt.lastSentAt > 1500L
             val opus = rt.encoder.encode(call.pcm)
-            sendToChannel(route.channelId, opus)
+            sendToChannel(routeChannel, opus)
             rt.lastSentAt = now
             rt.lastAudioAt = now
+            if (wasSilent && opus.isNotEmpty()) {
+                pushAudioEvent(routeChannel, "sending", "first Opus for TG ${call.talkgroup}")
+            }
         }
         // Only the routed talkgroup channel opens; bare sync does not light siblings.
         for (ch in cfg.channels.filter { it.enabled && it.digital && it.id in channelIds }) {
             val rt = channelRuntime[ch.id] ?: continue
+            rt.digitalSync = result.sync
             if (ch.id in activeDigitalIds) continue
             if (rt.lastHeardAt == 0L || now - rt.lastHeardAt > 800L) {
                 rt.toneOpen = false
+                if (!result.sync) {
+                    rt.unrouted = false
+                    rt.encrypted = false
+                }
                 if (rt.quality == "DMR sync" || rt.quality == "encrypted") rt.quality = "—"
             } else if (result.sync && activeDigitalIds.isEmpty()) {
                 rt.quality = "DMR sync"
             }
         }
+    }
+
+    /**
+     * Prefer explicit digital.routes. When a digital channel has a talkgroup but no route row,
+     * use the channel's own talkgroup field (Setup saves it; older configs omit routes).
+     */
+    private fun resolveDigitalRoutes(
+        cfg: FeederConfig,
+        channelIds: Set<String>,
+    ): List<Pair<String, String>> {
+        val routes = cfg.digital.routes
+            .filter { it.talkgroup.isNotBlank() && it.channelId.isNotBlank() }
+            .map { it.talkgroup to it.channelId }
+            .toMutableList()
+        val routedChannels = routes.map { it.second }.toSet()
+        for (ch in cfg.channels.filter { it.enabled && it.digital && it.id in channelIds }) {
+            if (ch.id in routedChannels) continue
+            val tg = talkgroupKey(ch.talkgroup)
+            if (tg.isBlank()) continue
+            routes += ch.talkgroup to ch.id
+        }
+        return routes
     }
 
     private fun sendToChannel(channelId: String, frames: List<ByteArray>) {
@@ -731,6 +1139,8 @@ class FeederEngine(private val context: Context) {
     companion object {
         private const val TAG = "FeederEngine"
         private const val TRAFFIC_HISTORY_SEC = 600 // 10 minutes
+        private const val TICK_BUDGET_US = 60_000L
+        private const val AUDIO_EVENT_LIMIT = 30
         private const val USB_PERMISSION_FAULT =
             "USB permission is missing. Tap Allow on the prompt. If no prompt appears, unplug and replug the stick. On an Atlas device, set Knox USB host (OTG) to Allowed, include USB class VEN or leave the class list empty, and add USB default access for com.copix.meshrelayandroidfeeder vendor 1d50 product 60a1."
         private const val USB_OPEN_FAULT =

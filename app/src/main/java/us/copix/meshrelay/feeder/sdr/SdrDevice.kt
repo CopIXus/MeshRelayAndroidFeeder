@@ -25,6 +25,12 @@ interface SdrTuner {
     /** Empty when this tuner is producing real samples. Otherwise what the operator must do. */
     fun fault(): String = ""
     fun sampleRateHz(): Double = profile.sampleRateMhz * 1e6
+    /** Measured IQ rate from USB bytes in the last second. */
+    fun liveMsps(): Double = 0.0
+    /** Configured stream rate in Msps. */
+    fun rateMsps(): Double = sampleRateHz() / 1e6
+    /** Queued IQ chunks waiting for the demod tick. */
+    fun queueDepth(): Int = 0
 }
 
 class SimulatedTuner(

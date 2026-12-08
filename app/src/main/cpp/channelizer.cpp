@@ -3,7 +3,8 @@
  *
  *   external fun nativeCreate(sampleRate: Double, audioRate: Int, maxChannels: Int): Long
  *   external fun nativeDestroy(handle: Long)
- *   external fun nativeSetChannel(handle: Long, index: Int, offsetHz: Double)   // NaN = off
+ *   external fun nativeSetChannel(handle: Long, index: Int, offsetHz: Double, mode: Int)
+ *       // NaN offset = off; mode 0 = NFM, 1 = AM
  *   external fun nativeProcess(handle: Long, iq: FloatArray): Array<FloatArray>
  *       One FloatArray per slot (size maxChannels); unused/idle slots are empty arrays.
  */
@@ -66,6 +67,7 @@ std::vector<float> designLowPass(double rate, double cutoffHz, double transition
 
 struct ChannelSlot {
     bool active = false;
+    int mode = 0; // 0 NFM, 1 AM
     double offsetHz = 0.0;
     int k0 = 0;
     std::vector<int> srcBin;
@@ -80,6 +82,7 @@ struct ChannelSlot {
     int fineRenorm = 0;
 
     float prevR = 1.0f, prevI = 0.0f;
+    double amDc = 0.0;
 
     std::vector<float> firHist;
     int firPos = 0;
@@ -127,6 +130,7 @@ void resetSlotState(Channelizer* c, ChannelSlot& s) {
     s.fineRenorm = 0;
     s.prevR = 1.0f;
     s.prevI = 0.0f;
+    s.amDc = 0.0;
     s.firHist.assign(c->audioFir.size() * 2, 0.0f);
     s.firPos = 0;
     s.tNext = 0.0;
@@ -161,12 +165,20 @@ void emitBaseband(Channelizer* c, ChannelSlot& s, float zr, float zi) {
         }
     }
 
-    float dot = r * s.prevR + i * s.prevI;
-    float cross = i * s.prevR - r * s.prevI;
-    s.prevR = r;
-    s.prevI = i;
-    float det = (dot == 0.0f && cross == 0.0f) ? 0.0f : std::atan2(cross, dot);
-    float audio = static_cast<float>(det * c->bbRate / (2.0 * kPi) / kDeviationHz);
+    float audio;
+    if (s.mode == 1) {
+        // AM envelope: magnitude minus slow DC (carrier), scaled into roughly +/-1.
+        float mag = std::sqrt(r * r + i * i);
+        s.amDc = s.amDc * 0.995 + mag * 0.005;
+        audio = static_cast<float>((mag - s.amDc) * 4.0);
+    } else {
+        float dot = r * s.prevR + i * s.prevI;
+        float cross = i * s.prevR - r * s.prevI;
+        s.prevR = r;
+        s.prevI = i;
+        float det = (dot == 0.0f && cross == 0.0f) ? 0.0f : std::atan2(cross, dot);
+        audio = static_cast<float>(det * c->bbRate / (2.0 * kPi) / kDeviationHz);
+    }
 
     const int taps = static_cast<int>(c->audioFir.size());
     s.firHist[static_cast<size_t>(s.firPos)] = audio;
@@ -289,18 +301,20 @@ void channelizer_destroy(Channelizer* c) {
     delete c;
 }
 
-void channelizer_set_channel(Channelizer* c, int index, double offsetHz) {
+void channelizer_set_channel(Channelizer* c, int index, double offsetHz, int mode) {
     if (!c || index < 0 || index >= c->maxChannels) return;
     ChannelSlot& s = c->slots[static_cast<size_t>(index)];
+    const int useMode = (mode == 1) ? 1 : 0;
     if (std::isnan(offsetHz) || std::fabs(offsetHz) + kStopHalfHz >= c->sampleRate / 2.0) {
         s.active = false;
         s.pcm.clear();
         return;
     }
-    if (s.active && s.offsetHz == offsetHz) return;
+    if (s.active && s.offsetHz == offsetHz && s.mode == useMode) return;
 
     const int N = c->fftSize;
     const int M = c->bbSize;
+    s.mode = useMode;
     s.offsetHz = offsetHz;
     s.k0 = static_cast<int>(std::lround(offsetHz / c->binHz));
     s.srcBin.assign(static_cast<size_t>(M), 0);
@@ -367,8 +381,8 @@ Java_us_copix_meshrelay_feeder_audio_FftChannelizer_nativeDestroy(
 
 extern "C" JNIEXPORT void JNICALL
 Java_us_copix_meshrelay_feeder_audio_FftChannelizer_nativeSetChannel(
-        JNIEnv*, jobject, jlong handle, jint index, jdouble offsetHz) {
-    channelizer_set_channel(reinterpret_cast<Channelizer*>(handle), index, offsetHz);
+        JNIEnv*, jobject, jlong handle, jint index, jdouble offsetHz, jint mode) {
+    channelizer_set_channel(reinterpret_cast<Channelizer*>(handle), index, offsetHz, mode);
 }
 
 extern "C" JNIEXPORT jobjectArray JNICALL

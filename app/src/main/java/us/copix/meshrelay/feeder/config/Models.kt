@@ -23,15 +23,22 @@ data class FeederConfig(
 )
 
 /**
- * Conventional DMR listens on the system repeater, not on a talkgroup row.
- * Elizabethton police (TG 1) and fire (TG 4) share Paty Hill; that frequency
- * is the first entry on the system. Analog channels keep their own frequency.
+ * Conventional DMR listens on system repeater frequencies, not on a talkgroup row.
+ * Elizabethton is dual-site: Paty Hill 155.415 and Milligan 155.685 (same TG1/TG4
+ * routing). [receiveMhz] is the primary (first listed) site for status/display;
+ * [receiveMhzList] is every site the decoder must scan — matching Linux SDRTrunk.
+ * Analog channels keep their own frequency.
  */
-fun Channel.receiveMhz(config: FeederConfig): Double {
-    if (!digital) return frequencyMhz
+fun Channel.receiveMhz(config: FeederConfig): Double =
+    receiveMhzList(config).firstOrNull() ?: 0.0
+
+/** All RF frequencies this channel must be decoded on (digital = full system list). */
+fun Channel.receiveMhzList(config: FeederConfig): List<Double> {
+    if (!digital) return listOfNotNull(frequencyMhz.takeIf { it > 0.0 })
     val sys = config.systems.find { systemId.isNotBlank() && it.id == systemId }
-    val listed = sys?.frequenciesMhz?.firstOrNull { it > 0.0 } ?: 0.0
-    return if (listed > 0.0) listed else frequencyMhz
+    val listed = sys?.frequenciesMhz?.filter { it > 0.0 }.orEmpty().distinct()
+    if (listed.isNotEmpty()) return listed
+    return listOfNotNull(frequencyMhz.takeIf { it > 0.0 })
 }
 
 @Serializable

@@ -49,6 +49,12 @@ class AirspyTuner(
 
     override fun sampleRateHz(): Double = rateHz.toDouble()
 
+    override fun liveMsps(): Double = liveMsps
+
+    override fun rateMsps(): Double = rateHz / 1e6
+
+    override fun queueDepth(): Int = ready.size
+
     override fun iqSource(): String {
         val live = liveMsps
         return if (streaming && live > 0.0) "$status · ${"%.2f".format(live)} live" else status
