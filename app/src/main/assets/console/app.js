@@ -174,12 +174,26 @@ function paintSpark(canvas, traf) {
   }
 }
 
+function channelToneLabel(c) {
+  if (c.digital) return 'DMR';
+  const mode = String(c.mode || 'NFM').toUpperCase();
+  if (mode === 'AM') return 'AM';
+  const tt = String(c.tone_type || 'none').toLowerCase();
+  if (tt === 'ctcss' && c.tone_hz > 0) return 'CTCSS ' + Number(c.tone_hz).toFixed(1);
+  if (tt === 'dcs' && String(c.dcs_code || '').trim()) return 'DCS ' + String(c.dcs_code).trim();
+  return 'CSQ';
+}
+
+function channelFreqToneLabel(c) {
+  return channelMhzLabel(c) + ' · ' + channelToneLabel(c);
+}
+
 function channelHint(c) {
   const mhz = (c.receive_mhz || c.frequency_mhz)
     ? Number(c.receive_mhz || c.frequency_mhz).toFixed(4) + ' MHz'
     : '—';
   const stage = c.stage || (c.carrier ? 'carrier' : 'idle');
-  const bits = [mhz, stage];
+  const bits = [mhz, channelToneLabel(c), stage];
   if (c.stage_detail) bits.push(c.stage_detail);
   else {
     bits.push('calls ' + (c.calls || 0));
@@ -202,13 +216,68 @@ function stageBadgeClass(stage) {
   return '';
 }
 
+function channelParkKind(c) {
+  const status = String(c.status || '');
+  const stage = String(c.stage || '');
+  if (!c.enabled || status === 'disabled' || stage === 'disabled') return 'disabled';
+  if (/needs another/i.test(status) || /no receiver/i.test(c.fault || '') || (!c.receiver_id && c.enabled !== false && /Need/i.test(status))) {
+    return 'needs';
+  }
+  return 'active';
+}
+
+function channelMhzLabel(c) {
+  const mhz = c.receive_mhz || c.frequency_mhz;
+  return mhz ? Number(mhz).toFixed(4) + ' MHz' : '—';
+}
+
+function renderParkedPills(el, groups) {
+  if (!el) return;
+  const disabled = groups.disabled || [];
+  const needs = groups.needs || [];
+  if (!disabled.length && !needs.length) {
+    el.classList.add('hide');
+    el.innerHTML = '';
+    return;
+  }
+  el.classList.remove('hide');
+  let html = '';
+  if (disabled.length) {
+    html += '<div class="ch-parked-group"><h4>Disabled</h4><div class="ch-parked-row">' +
+      disabled.map((c) =>
+        `<span class="ch-mini disabled" title="${esc((c.name || c.id) + ' · ' + channelFreqToneLabel(c))}"><b>${esc(c.name || c.id)}</b><em>${esc(channelFreqToneLabel(c))}</em></span>`
+      ).join('') + '</div></div>';
+  }
+  if (needs.length) {
+    html += '<div class="ch-parked-group"><h4>Needs another stick</h4><div class="ch-parked-row">' +
+      needs.map((c) =>
+        `<span class="ch-mini needs-stick" title="${esc(c.fault || c.status || channelFreqToneLabel(c))}"><b>${esc(c.name || c.id)}</b><em>${esc(channelFreqToneLabel(c))} · ${esc(c.status || 'needs stick')}</em></span>`
+      ).join('') + '</div></div>';
+  }
+  el.innerHTML = html;
+}
+
+function partitionChannels(chans) {
+  const active = [];
+  const disabled = [];
+  const needs = [];
+  (chans || []).forEach((c) => {
+    const kind = channelParkKind(c);
+    if (kind === 'disabled') disabled.push(c);
+    else if (kind === 'needs') needs.push(c);
+    else active.push(c);
+  });
+  return { active, disabled, needs };
+}
+
 function renderAudio(st) {
   const audio = st.audio || {};
   const stages = audio.channels || st.channels || [];
+  const parts = partitionChannels(stages);
   const box = $('audioStages');
   if (box) {
-    box.innerHTML = stages.length
-      ? stages.map((c) => {
+    box.innerHTML = parts.active.length
+      ? parts.active.map((c) => {
           const cls = stageBadgeClass(c.stage);
           const sess = c.session_online ? 'session online' : (c.session_error || 'no session');
           const sent = (c.frames_sent != null) ? (' · sent ' + c.frames_sent) : '';
@@ -217,10 +286,11 @@ function renderAudio(st) {
             ? (' · last send ' + Math.round(c.last_sent_age_ms / 1000) + 's ago')
             : '';
           return `<div class="audiostage"><b>${esc(c.name || c.id)} · <span class="bd ${cls}">${esc(c.stage || 'idle')}</span></b>` +
-            `<em>${esc(c.detail || c.stage_detail || '')}${c.digital ? ' · digital' : ' · analog'} · ${esc(sess)}${sent}${drop}${age}</em></div>`;
+            `<em>${esc(channelFreqToneLabel(c))} · ${esc(c.detail || c.stage_detail || '')}${c.digital ? ' · digital' : ' · analog'} · ${esc(sess)}${sent}${drop}${age}</em></div>`;
         }).join('')
-      : '<span class="hint">No channels configured.</span>';
+      : '<span class="hint">No active channels.</span>';
   }
+  renderParkedPills($('audioParked'), parts);
   const reps = (audio.repeaters || (st.digital && st.digital.repeaters) || []);
   const repBox = $('audioRepeaters');
   if (repBox) {
@@ -288,22 +358,25 @@ function renderUsb(usb) {
 function renderChannels(chans) {
   const cards = $('chCards');
   const table = $('chTable');
-  const sig = chans.map((c) => c.id).join('\n');
+  const parts = partitionChannels(chans);
+  const active = parts.active;
+  renderParkedPills($('chParked'), parts);
+  const sig = active.map((c) => c.id).join('\n') + '|d:' + parts.disabled.map((c) => c.id).join(',') + '|n:' + parts.needs.map((c) => c.id).join(',');
   if (cards.dataset.sig !== sig) {
     cards.dataset.sig = sig;
-    cards.innerHTML = chans.length ? chans.map((c) =>
+    cards.innerHTML = active.length ? active.map((c) =>
       `<div class="chcard" data-id="${esc(c.id)}"><div class="top"><b></b><span class="bd"></span></div>` +
       `<div class="hint"></div><div class="ch-fault hide"></div>` +
       `<canvas class="ch-wf" data-ch="${esc(c.id)}" width="320" height="28" aria-hidden="true"></canvas></div>`
-    ).join('') : '<p class="hint">No channels configured.</p>';
-    table.innerHTML = '<table><thead><tr><th>Name</th><th>MHz</th><th>Status</th><th>Stage</th><th>Calls</th><th>Unit</th><th>Quality</th><th>Receiver</th><th>Traffic</th></tr></thead><tbody>' +
-      chans.map((c) =>
-        `<tr data-id="${esc(c.id)}"><td class="nm"></td><td class="mhz"></td><td><span class="bd"></span></td>` +
+    ).join('') : '<p class="hint">No active channels.</p>';
+    table.innerHTML = '<table><thead><tr><th>Name</th><th>MHz</th><th>Tone</th><th>Status</th><th>Stage</th><th>Calls</th><th>Unit</th><th>Quality</th><th>Receiver</th><th>Traffic</th></tr></thead><tbody>' +
+      active.map((c) =>
+        `<tr data-id="${esc(c.id)}"><td class="nm"></td><td class="mhz"></td><td class="tone"></td><td><span class="bd"></span></td>` +
         `<td class="stage"></td><td class="calls"></td><td class="unit"></td><td class="qual"></td><td class="rx"></td>` +
         `<td><div class="ch-fault hide"></div><canvas class="ch-wf" data-ch="${esc(c.id)}" width="220" height="18" aria-hidden="true"></canvas></td></tr>`
       ).join('') + '</tbody></table>';
   }
-  chans.forEach((c) => {
+  active.forEach((c) => {
     const card = cards.querySelector('.chcard[data-id="' + c.id + '"]');
     if (card) {
       card.querySelector('b').textContent = c.name || '';
@@ -318,8 +391,9 @@ function renderChannels(chans) {
     const row = table.querySelector('tr[data-id="' + c.id + '"]');
     if (!row) return;
     row.querySelector('.nm').textContent = c.name || '';
-    const mhz = c.receive_mhz || c.frequency_mhz;
-    row.querySelector('.mhz').textContent = mhz ? Number(mhz).toFixed(4) : '—';
+    row.querySelector('.mhz').textContent = channelMhzLabel(c).replace(' MHz', '') || '—';
+    const toneEl = row.querySelector('.tone');
+    if (toneEl) toneEl.textContent = channelToneLabel(c);
     const bd = row.querySelector('.bd');
     bd.className = 'bd ' + (c.statusClass || '');
     bd.textContent = c.status || '';
@@ -333,7 +407,7 @@ function renderChannels(chans) {
     fault.textContent = c.fault || '';
     fault.classList.toggle('hide', !c.fault);
   });
-  const paint = () => paintChannelSparks(chans);
+  const paint = () => paintChannelSparks(active);
   if (cards.dataset.painted === sig) paint();
   else {
     cards.dataset.painted = sig;

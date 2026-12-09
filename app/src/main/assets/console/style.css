@@ -59,6 +59,14 @@ input.field-saved,select.field-saved,textarea.field-saved{border-color:#34d399;b
 .audiostage b{display:block}
 .audiostage em{color:var(--muted);font-style:normal;font-size:12px;display:block;margin-top:4px}
 .audiolog{background:var(--field);border-radius:10px;padding:10px;max-height:180px;overflow:auto;white-space:pre-wrap;font:12px/1.4 ui-monospace,Consolas,monospace;margin:8px 0 14px}
+.ch-parked{margin:10px 0 4px;display:grid;gap:10px}
+.ch-parked-group h4{margin:0 0 6px;font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+.ch-parked-row{display:flex;flex-wrap:wrap;gap:6px}
+.ch-mini{display:inline-flex;flex-direction:column;gap:1px;max-width:100%;padding:5px 10px;border-radius:999px;font-size:12px;line-height:1.25;border:1px solid transparent}
+.ch-mini b{font-weight:700;font-size:12px}
+.ch-mini em{font-style:normal;font-size:11px;opacity:.85}
+.ch-mini.disabled{background:#1a222d;color:#8b98a8;border-color:#2a3545}
+.ch-mini.needs-stick{background:#3d3210;color:var(--warn);border-color:#5c4a14}
 .hide{display:none!important}
 .sh{display:flex;justify-content:space-between;align-items:center;margin:8px 0}
 .phones{display:grid;gap:10px}

@@ -15,6 +15,7 @@ import us.copix.meshrelay.feeder.plan.Profiles
 class UsbInventory(context: Context) {
     private val app = context.applicationContext
     private val manager = app.getSystemService(Context.USB_SERVICE) as UsbManager
+    private val serialCache = app.getSharedPreferences(PREFS_SERIAL, Context.MODE_PRIVATE)
 
     /** Supported SDR sticks only (used by the planner). */
     fun list(): List<UsbDeviceInfo> {
@@ -165,16 +166,47 @@ class UsbInventory(context: Context) {
         null
     }
 
-    private fun safeSerial(d: UsbDevice): String = try {
-        d.serialNumber?.takeIf { it.isNotBlank() } ?: d.deviceName.substringAfterLast('/')
-    } catch (_: SecurityException) {
-        d.deviceName.substringAfterLast('/')
+    private fun cacheKey(d: UsbDevice): String =
+        "%04x:%04x:%s".format(d.vendorId, d.productId, d.deviceName)
+
+    private fun rememberSerial(d: UsbDevice, serial: String) {
+        if (serial.isBlank()) return
+        // Don't persist path-only placeholders — they collide across hubs.
+        if (serial == d.deviceName.substringAfterLast('/')) return
+        try {
+            serialCache.edit().putString(cacheKey(d), serial).apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun cachedSerial(d: UsbDevice): String? = try {
+        serialCache.getString(cacheKey(d), null)?.takeIf { it.isNotBlank() }
     } catch (_: Exception) {
-        d.deviceName.substringAfterLast('/')
+        null
+    }
+
+    private fun safeSerial(d: UsbDevice): String {
+        val pathId = d.deviceName.substringAfterLast('/')
+        return try {
+            val live = d.serialNumber?.takeIf { it.isNotBlank() }
+            if (live != null) {
+                rememberSerial(d, live)
+                live
+            } else {
+                cachedSerial(d) ?: pathId
+            }
+        } catch (_: SecurityException) {
+            // After an APK update Android often revokes USB grants; keep last EEPROM
+            // serial so role=dmr / locked centers still match until Allow is tapped.
+            cachedSerial(d) ?: pathId
+        } catch (_: Exception) {
+            cachedSerial(d) ?: pathId
+        }
     }
 
     companion object {
         private const val TAG = "UsbInventory"
+        private const val PREFS_SERIAL = "usb_serial_cache"
         const val ACTION_USB_PERMISSION = "us.copix.meshrelay.feeder.USB_PERMISSION"
 
         fun isSupported(vendorId: Int, productId: Int): Boolean {

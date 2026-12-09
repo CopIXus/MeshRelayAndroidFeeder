@@ -48,6 +48,7 @@ data class StickIn(
     val profile: Profile,
     val lockedCenter: Double = 0.0,
     val locked: Boolean = false,
+    val role: String = "",
 )
 
 object Planner {
@@ -61,6 +62,7 @@ object Planner {
                 profile = Profiles.of(locked?.profile?.ifBlank { u.profile } ?: u.profile),
                 lockedCenter = if (locked?.locked == true) locked.centerMhz else 0.0,
                 locked = locked?.locked == true,
+                role = locked?.role.orEmpty(),
             )
         }.sortedByDescending { it.profile.usableSpanMhz }
 
@@ -86,8 +88,14 @@ object Planner {
         val usedIds = mutableSetOf<String>()
 
         // Prefer locked sticks first — digital channels need every system site in-band.
-        for (stick in sticks.filter { it.locked && it.lockedCenter > 0 }) {
+        // role=dmr sticks claim first and stay digital-only (Linux SDRTrunk parity:
+        // dedicated city DMR stick must not lose Paty/Milligan to a wider Airspy pack).
+        val lockedSticks = sticks.filter { it.locked && it.lockedCenter > 0 }
+            .sortedByDescending { it.role.equals("dmr", ignoreCase = true) }
+        for (stick in lockedSticks) {
+            val dmrOnly = stick.role.equals("dmr", ignoreCase = true)
             val fitted = remaining.filter { ch ->
+                if (dmrOnly && !ch.digital) return@filter false
                 ch.receiveMhzList(config).all { freqFits(stick.profile, stick.lockedCenter, it) }
             }
             if (fitted.isEmpty()) continue
@@ -177,7 +185,11 @@ object Planner {
         used += ReceiverOut(
             receiverId = stick.id,
             profile = stick.profile.name,
-            role = if (channels.any { it.digital }) "mixed" else "analog",
+            role = when {
+                stick.role.equals("dmr", ignoreCase = true) && channels.all { it.digital } -> "dmr"
+                channels.any { it.digital } -> "mixed"
+                else -> "analog"
+            },
             centerMhz = center,
             channelIds = channels.map { it.id },
             spareMhz = max(0.0, stick.profile.usableSpanMhz - span),

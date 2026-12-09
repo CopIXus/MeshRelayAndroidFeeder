@@ -65,6 +65,79 @@ class PlannerTest {
     }
 
     @Test
+    fun lockedDmrRoleTakesOnlyDigitalChannels() {
+        val cfg = FeederConfig(
+            channels = listOf(
+                Channel(id = "city_police", name = "City Police", frequencyMhz = 155.415, digital = true, systemId = "elizabethton", enabled = true),
+                Channel(id = "sheriff", name = "Sheriff", frequencyMhz = 155.535, enabled = true),
+            ),
+            systems = listOf(
+                RadioSystem(id = "elizabethton", name = "Elizabethton DMR", protocol = "dmr", frequenciesMhz = listOf(155.415, 155.685)),
+            ),
+            receivers = listOf(
+                us.copix.meshrelay.feeder.config.Receiver(
+                    serial = "s0",
+                    label = "City DMR RTL",
+                    profile = "rtlsdr",
+                    role = "dmr",
+                    centerMhz = 155.55,
+                    locked = true,
+                ),
+            ),
+        )
+        val usb = listOf(
+            UsbDeviceInfo(id = "0", name = "RTL", serial = "s0", profile = "rtlsdr"),
+            UsbDeviceInfo(id = "1", name = "RTL", serial = "s1", profile = "rtlsdr"),
+        )
+        val a = Planner.plan(cfg, usb)
+        val dmr = a.receivers.first { it.serial == "s0" }
+        assertEquals(listOf("city_police"), dmr.channelIds)
+        assertEquals("dmr", dmr.role)
+        assertTrue(a.channels.any { it.channelId == "sheriff" && it.receiverId == "1" })
+    }
+
+    @Test
+    fun lockedDmrStickClaimsBeforeWiderAirspy() {
+        val cfg = FeederConfig(
+            channels = listOf(
+                Channel(id = "city_police", name = "City Police", frequencyMhz = 155.415, digital = true, systemId = "elizabethton", enabled = true),
+                Channel(id = "city_fire", name = "City Fire", frequencyMhz = 155.415, digital = true, systemId = "elizabethton", enabled = true),
+                Channel(id = "sheriff", name = "Sheriff", frequencyMhz = 155.535, enabled = true),
+            ),
+            systems = listOf(
+                RadioSystem(id = "elizabethton", name = "Elizabethton DMR", protocol = "dmr", frequenciesMhz = listOf(155.415, 155.685)),
+            ),
+            receivers = listOf(
+                us.copix.meshrelay.feeder.config.Receiver(
+                    serial = "air",
+                    label = "Airspy Mini",
+                    profile = "airspy_mini",
+                    role = "vhf",
+                    centerMhz = 153.33625,
+                    locked = true,
+                ),
+                us.copix.meshrelay.feeder.config.Receiver(
+                    serial = "s0",
+                    label = "City DMR RTL",
+                    profile = "rtlsdr",
+                    role = "dmr",
+                    centerMhz = 155.55,
+                    locked = true,
+                ),
+            ),
+        )
+        val usb = listOf(
+            UsbDeviceInfo(id = "0", name = "RTL", serial = "s0", profile = "rtlsdr"),
+            UsbDeviceInfo(id = "a", name = "Airspy", serial = "air", profile = "airspy_mini"),
+        )
+        val a = Planner.plan(cfg, usb)
+        val dmr = a.receivers.first { it.serial == "s0" }
+        assertEquals(listOf("city_police", "city_fire"), dmr.channelIds)
+        assertEquals("dmr", dmr.role)
+        assertTrue(a.channels.any { it.channelId == "sheriff" && it.receiverId == "a" })
+    }
+
+    @Test
     fun digitalDualSitePacksBothPatyAndMilligan() {
         // Linux SDRTrunk playlist: Paty 155.415 + Milligan 155.685, center ~155.55.
         val cfg = FeederConfig(

@@ -20,7 +20,8 @@ data class GateResult(
  *
  * NFM also requires an FM carrier ([NoiseSquelch]), so discriminator noise on an
  * empty channel is never sent. AM (aviation) skips the FM noise test and opens on
- * envelope RMS only. Hang time after the carrier drops is sent as silence.
+ * envelope RMS with a higher threshold (native RF mute zeros idle noise first).
+ * Hang time after the carrier drops is sent as silence.
  */
 class ToneGate(
     private val toneType: String,
@@ -36,7 +37,9 @@ class ToneGate(
     private val prerollSamples = (sampleRate * prerollMs / 1000).coerceAtLeast(0)
     private val buf = ArrayDeque<Float>()
     private val squelch = if (am) null else NoiseSquelch(sampleRate)
-    private val amCarrier = if (am) CarrierSquelch(sampleRate) else null
+    // AM audio-RMS gate is stricter than NFM carrier squelch: residual envelope
+    // noise after DC removal sits around 0.02–0.04; real voice is well above that.
+    private val amCarrier = if (am) CarrierSquelch(sampleRate, thresh = 0.055, hyst = 0.035) else null
     private val detector: Detector = when {
         am -> amCarrier!!
         toneType.equals("ctcss", ignoreCase = true) && toneHz > 0 -> CtcssDetector(toneHz, sampleRate)
@@ -194,8 +197,10 @@ class Biquad private constructor(
 /** Linux CTCSS Goertzel block detector (internal/audio/ctcss.go). */
 class CtcssDetector(toneHz: Double, sampleRate: Int) : Detector {
     private val coeff = 2.0 * cos(2.0 * PI * toneHz / sampleRate)
-    private val thresh = 0.17
-    private val hyst = 0.11
+    // Slightly below Linux defaults so a quieted carrier with a weak PL (e.g. Detention
+    // 146.2) still opens once NoiseSquelch already shows carrier present.
+    private val thresh = 0.13
+    private val hyst = 0.09
     private val needHits = 2
     private val needMiss = 2
     private val block = max(320, sampleRate * 2 / 5) // ~400 ms
@@ -313,9 +318,11 @@ class DcsDetector(code: String, sampleRate: Int) : Detector {
 }
 
 /** Linux carrier squelch for tone_type none / AM envelope RMS. */
-class CarrierSquelch(sampleRate: Int) : Detector {
-    private val thresh = 0.018
-    private val hyst = 0.012
+class CarrierSquelch(
+    sampleRate: Int,
+    private val thresh: Double = 0.018,
+    private val hyst: Double = 0.012,
+) : Detector {
     private val needHits = 2
     private val needMiss = 3
     private val block = max(160, sampleRate / 20)

@@ -85,4 +85,39 @@ class ToneGateTest {
         }
         assertFalse(det.process(neighbor))
     }
+
+    @Test
+    fun amGateStaysShutOnEnvelopeNoise() {
+        val rate = 16000
+        val g = ToneGate("none", 0.0, "", rate, 0, 200, am = true)
+        val rnd = java.util.Random(19)
+        var t = 0L
+        repeat(80) {
+            // Residual AM envelope noise after DC removal (~0.03 RMS) must not open.
+            val chunk = FloatArray(320) { (rnd.nextGaussian() * 0.03).toFloat().coerceIn(-1f, 1f) }
+            val r = g.process(chunk, t)
+            assertTrue(r.transmit.isEmpty())
+            assertFalse(r.open)
+            t += 20
+        }
+    }
+
+    @Test
+    fun amGateOpensOnVoiceLevelAudio() {
+        val rate = 16000
+        val g = ToneGate("none", 0.0, "", rate, 0, 200, am = true)
+        val voice = FloatArray(rate / 5) { i ->
+            (0.25 * sin(2.0 * PI * 800.0 * i / rate)).toFloat()
+        }
+        var t = 0L
+        var opened = false
+        var i = 0
+        while (i + 320 <= voice.size) {
+            val chunk = voice.copyOfRange(i, i + 320)
+            if (g.process(chunk, t).open) opened = true
+            t += 20
+            i += 320
+        }
+        assertTrue(opened)
+    }
 }

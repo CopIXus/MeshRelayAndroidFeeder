@@ -238,8 +238,10 @@ class FeederEngine(private val context: Context) {
     ): ChannelStatus {
         val rt = channelRuntime[ch.id]
         val assigned = assignment.channels.find { it.channelId == ch.id }
-        val rxAssign = assignment.receivers.find { it.receiverId == assigned?.receiverId }
-        val halfMhz = (tuners[assigned?.receiverId]?.sampleRateHz() ?: 0.0) / 1e6 * 0.40
+        val assignedRx = assigned?.receiverId.orEmpty()
+        val rxAssign = if (assignedRx.isEmpty()) null else assignment.receivers.find { it.receiverId == assignedRx }
+        // ConcurrentHashMap rejects null keys — disabled channels are absent from assignment.
+        val halfMhz = (assignedRx.takeIf { it.isNotEmpty() }?.let { tuners[it] }?.sampleRateHz() ?: 0.0) / 1e6 * 0.40
         val rfList = ch.receiveMhzList(cfg)
         val rfMhz = rfList.firstOrNull() ?: ch.receiveMhz(cfg)
         // Warn if any required site (e.g. Milligan) falls outside the stick window.
@@ -260,8 +262,12 @@ class FeederEngine(private val context: Context) {
             name = ch.name,
             enabled = ch.enabled,
             digital = ch.digital,
+            mode = ch.mode.ifBlank { if (ch.digital) "DMR" else "NFM" },
             frequencyMhz = ch.frequencyMhz,
             receiveMhz = rfMhz,
+            toneType = ch.toneType,
+            toneHz = ch.toneHz,
+            dcsCode = ch.dcsCode,
             toneOpen = rt?.toneOpen == true,
             lastHeardAt = rt?.lastHeardAt ?: 0L,
             lastHeardAgeMs = if (rt != null && rt.lastHeardAt > 0) now - rt.lastHeardAt else -1,
@@ -334,8 +340,17 @@ class FeederEngine(private val context: Context) {
             AudioChannelStage(
                 id = c.id,
                 name = c.name,
+                enabled = c.enabled,
                 digital = c.digital,
+                mode = c.mode,
+                frequencyMhz = c.frequencyMhz,
                 receiveMhz = c.receiveMhz,
+                toneType = c.toneType,
+                toneHz = c.toneHz,
+                dcsCode = c.dcsCode,
+                receiverId = c.receiverId,
+                status = c.status,
+                fault = c.fault,
                 stage = c.stage,
                 detail = c.stageDetail,
                 toneOpen = c.toneOpen,
@@ -601,6 +616,13 @@ class FeederEngine(private val context: Context) {
     }
 
     private suspend fun rebuild(reason: String) {
+        // APK updates revoke USB grants; ask again before planning so EEPROM serials
+        // (and role=dmr locks) come back as soon as the user taps Allow.
+        try {
+            usb.requestAll()
+        } catch (e: Exception) {
+            Log.w(TAG, "usb requestAll failed", e)
+        }
         val cfg = store.current()
         val devices = try {
             usb.list()
@@ -706,7 +728,7 @@ class FeederEngine(private val context: Context) {
         outOfBand: Boolean,
     ): String {
         if (!ch.enabled) return ""
-        val tuner = tuners[assigned?.receiverId]
+        val tuner = assigned?.receiverId?.takeIf { it.isNotEmpty() }?.let { tuners[it] }
         val tunerFault = tuner?.fault().orEmpty()
         if (tuner == null || tunerFault.isNotBlank()) {
             return tunerFault.ifBlank {
@@ -1015,15 +1037,25 @@ class FeederEngine(private val context: Context) {
             decodeUs = decodeUs,
             channelEnergy = result.channelEnergy,
         )
-        if (result.sync || result.calls.isNotEmpty() || !digitalStatus.receiving) {
-            digitalStatus = digitalStatus.copy(
-                enabled = true,
-                receiving = result.sync || repeaterStatus.values.any { it.sync },
-                detail = result.detail,
-                channelEnergy = result.channelEnergy,
-                lastTalkgroup = result.calls.firstOrNull()?.talkgroup ?: digitalStatus.lastTalkgroup,
-            )
-        }
+        // Always refresh aggregate DMR status. The old gate left "assembling voice"
+        // stuck after the burst ended because idle results were ignored while receiving=true.
+        val anySync = repeaterStatus.values.any { it.sync }
+        val live = repeaterStatus.values.firstOrNull { it.sync }
+        digitalStatus = digitalStatus.copy(
+            enabled = true,
+            receiving = anySync || result.calls.isNotEmpty(),
+            detail = when {
+                result.calls.isNotEmpty() -> result.detail
+                live != null -> live.detail.ifBlank { "DMR sync" }
+                else -> result.detail.ifBlank { "DMR idle" }
+            },
+            channelEnergy = when {
+                result.calls.isNotEmpty() || result.sync -> result.channelEnergy
+                live != null -> live.channelEnergy
+                else -> 0.0
+            },
+            lastTalkgroup = result.calls.firstOrNull()?.talkgroup ?: digitalStatus.lastTalkgroup,
+        )
         val activeDigitalIds = mutableSetOf<String>()
         for (call in result.calls) {
             val tg = call.talkgroup.toIntOrNull() ?: -1

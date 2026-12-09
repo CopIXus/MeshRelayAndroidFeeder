@@ -83,6 +83,11 @@ struct ChannelSlot {
 
     float prevR = 1.0f, prevI = 0.0f;
     double amDc = 0.0;
+    // AM RF squelch: power vs noise floor. Floor only adapts while closed so a
+    // continuous carrier (ATIS) does not raise the floor into itself.
+    double amPow = 0.0;
+    double amFloor = 0.0;
+    bool amCarrier = false;
 
     std::vector<float> firHist;
     int firPos = 0;
@@ -131,6 +136,9 @@ void resetSlotState(Channelizer* c, ChannelSlot& s) {
     s.prevR = 1.0f;
     s.prevI = 0.0f;
     s.amDc = 0.0;
+    s.amPow = 0.0;
+    s.amFloor = 0.0;
+    s.amCarrier = false;
     s.firHist.assign(c->audioFir.size() * 2, 0.0f);
     s.firPos = 0;
     s.tNext = 0.0;
@@ -168,9 +176,24 @@ void emitBaseband(Channelizer* c, ChannelSlot& s, float zr, float zi) {
     float audio;
     if (s.mode == 1) {
         // AM envelope: magnitude minus slow DC (carrier), scaled into roughly +/-1.
+        // Mute when no RF carrier — empty-channel envelope noise is loud enough to
+        // trip audio-RMS squelch and would otherwise stream static (e.g. idle Tower).
         float mag = std::sqrt(r * r + i * i);
         s.amDc = s.amDc * 0.995 + mag * 0.005;
-        audio = static_cast<float>((mag - s.amDc) * 4.0);
+        const double p = static_cast<double>(mag) * static_cast<double>(mag);
+        s.amPow = s.amPow * 0.995 + p * 0.005;
+        if (!s.amCarrier) {
+            if (s.amFloor <= 0.0) s.amFloor = s.amPow;
+            else s.amFloor = s.amFloor * 0.998 + s.amPow * 0.002;
+        }
+        const double openAbove = s.amFloor * 6.0 + 1e-8;
+        const double closeBelow = s.amFloor * 3.0 + 5e-9;
+        if (s.amCarrier) {
+            if (s.amPow < closeBelow) s.amCarrier = false;
+        } else if (s.amPow > openAbove) {
+            s.amCarrier = true;
+        }
+        audio = s.amCarrier ? static_cast<float>((mag - s.amDc) * 4.0) : 0.0f;
     } else {
         float dot = r * s.prevR + i * s.prevI;
         float cross = i * s.prevR - r * s.prevI;

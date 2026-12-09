@@ -101,31 +101,57 @@ class Mrs1Client(private val cfg: SessionConfig) {
     }
 
     private fun connectOnce() {
-        socket?.close()
-        val sock = DatagramSocket()
-        sock.soTimeout = 1500
-        socket = sock
-        address = InetAddress.getByName(cfg.host)
-        val session = handshake(sock)
-        sessionId = session.id
-        c2sKey = session.c2s
-        sendCtr.set(0)
-        if (cfg.forceJoin || cfg.channel in 150..199) {
-            sendInner(joinPacket(cfg.channel))
-        }
+        openSession()
         online.set(true)
         lastError = ""
-        safeLog("online ${cfg.username}@${cfg.host} sid=${session.id}")
+        safeLog("online ${cfg.username}@${cfg.host} sid=$sessionId")
+        // UDP sends still "succeed" after MeshRelay restarts, so refresh the
+        // session on a slow staggered cadence. Stay online across a successful
+        // refresh so the console does not flicker "not connected".
+        var nextRefreshAt = System.currentTimeMillis() + refreshIntervalMs()
         while (running.get() && online.get()) {
             try {
                 sendInner(heartbeatPacket())
                 Thread.sleep(10_000)
+                if (System.currentTimeMillis() >= nextRefreshAt) {
+                    openSession()
+                    nextRefreshAt = System.currentTimeMillis() + refreshIntervalMs()
+                    safeLog("refreshed ${cfg.username} sid=$sessionId")
+                }
             } catch (e: Exception) {
                 lastError = e.message ?: "heartbeat failed"
                 online.set(false)
                 break
             }
         }
+    }
+
+    /** Full HELLO/AUTH on a new socket; swaps keys under [sendLock]. */
+    private fun openSession() {
+        val sock = DatagramSocket()
+        sock.soTimeout = 1500
+        address = InetAddress.getByName(cfg.host)
+        val session = handshake(sock)
+        synchronized(sendLock) {
+            try {
+                socket?.close()
+            } catch (_: Exception) {
+            }
+            socket = sock
+            sessionId = session.id
+            c2sKey = session.c2s
+            sendCtr.set(0)
+        }
+        if (cfg.forceJoin || cfg.channel in 150..199) {
+            sendInner(joinPacket(cfg.channel))
+        }
+        lastError = ""
+    }
+
+    /** ~4 min + 0–2 min jitter so ~30 feeds do not re-auth as one wave. */
+    private fun refreshIntervalMs(): Long {
+        val jitter = (cfg.username.hashCode().toLong() and 0x7fffffffL) % 120_000L
+        return REAUTH_EVERY_MS + jitter
     }
 
     private data class SignedIn(val id: Int, val c2s: ByteArray)
@@ -259,5 +285,7 @@ class Mrs1Client(private val cfg: SessionConfig) {
     companion object {
         private const val TAG = "Mrs1Client"
         private const val CLIENT_NAME = "MeshRelayAndroidFeeder"
+        /** Base interval between quiet session refreshes (plus per-user jitter). */
+        private const val REAUTH_EVERY_MS = 240_000L
     }
 }

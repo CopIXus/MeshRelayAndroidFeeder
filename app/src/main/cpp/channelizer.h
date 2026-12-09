@@ -8,6 +8,7 @@
  *
  * mode: 0 = NFM (default), 1 = AM (aviation / airband).
  * NFM PCM scaling matches NfmDemod.kt: +/-5 kHz deviation -> +/-1.0, soft-limited.
+ * AM mutes PCM when RF power is at the noise floor so idle Tower/CTAF is silent.
  * Not thread-safe: one caller thread per Channelizer.
  */
 

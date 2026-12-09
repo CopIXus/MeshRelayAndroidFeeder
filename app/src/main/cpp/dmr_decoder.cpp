@@ -69,6 +69,9 @@ constexpr size_t kMaxHeldPcm = 16000 * 3 / 2;         // 1.5 s waiting for talkg
 constexpr size_t kMaxHeldFrames = 18;                 // one superframe
 constexpr float kAmbeGain = 7.0f / 32768.0f;          // mbelib float -> [-1, 1]
 constexpr float kMaxSliceError = 0.55f;               // mean |v - level|; idle noise is higher, voice is not
+constexpr int64_t kStickyTgHang = kDemodRate * 20;    // keep last TG ~20 s for conventional dispatch
+constexpr float kMinSyncDev = 2200.0f;                // Hz between +3/-3; noise false-locks below this
+constexpr float kMaxSyncDev = 5500.0f;
 
 // ---------------------------------------------------------------------------
 // Sync patterns (48 bits). All symbols are +3 (dibit 01) or -3 (dibit 11).
@@ -548,6 +551,13 @@ struct SlotState {
     std::vector<float> pcm;
     int voiceErrs = 0;
 
+    // Conventional sites (Elizabethton) often reuse the same TG for minutes; when EMB
+    // checksums fail under marginal SNR, keep the last good LC so voice is not discarded.
+    int stickyTg = 0;
+    int stickySrc = 0;
+    bool stickyPrivacy = false;
+    int64_t stickyAt = -1;
+
     Crypto crypto() const {
         // A decoded link-control privacy bit wins. A single flipped EMB PI bit
         // must not silence a clear call (Elizabethton PD/Fire are clear).
@@ -555,7 +565,19 @@ struct SlotState {
         if (piSet + piClear >= 2 && piSet != piClear) {
             return piSet > piClear ? Crypto::Encrypted : Crypto::Clear;
         }
+        // After a few voice bursts with no decisive PI, assume clear so AMBE is not
+        // thrown away while EMB is still assembling / retrying.
+        if (heldFrames.size() >= 6 && piSet <= piClear) return Crypto::Clear;
         return Crypto::Unknown;
+    }
+
+    void seedSticky(int64_t now) {
+        if (stickyTg == 0 || stickyAt < 0 || now - stickyAt > kStickyTgHang) return;
+        if (lcKnown) return;
+        talkgroup = stickyTg;
+        radioId = stickySrc;
+        lcKnown = true;
+        lcPrivacy = stickyPrivacy;
     }
 };
 
@@ -659,6 +681,9 @@ private:
         }
         for (int p = 0; p < kPatternCount; ++p) {
             const SyncPattern& pat = kPatterns[p];
+            // Elizabethton / Erwin are repeater (BS) conventional. MS/direct patterns
+            // false-lock on discriminator noise and inflate sync while LC never lands.
+            if (!pat.bs) continue;
             float sumPlus = 0.0f;
             for (int j = 0; j < 24; ++j) {
                 if (pat.sign[j] > 0) sumPlus += v[j];
@@ -666,9 +691,9 @@ private:
             float hi = sumPlus / pat.nPlus;
             float lo = (total - sumPlus) / (24 - pat.nPlus);
             float d = hi - lo;
-            if (d < 1800.0f || d > 6500.0f) continue;
+            if (d < kMinSyncDev || d > kMaxSyncDev) continue;
             float mid = 0.5f * (hi + lo);
-            float margin = 0.25f * d;
+            float margin = 0.28f * d;
             int violations = 0;
             float err = 0.0f;
             for (int j = 0; j < 24; ++j) {
@@ -677,9 +702,9 @@ private:
                 float e = v[j] - (pat.sign[j] > 0 ? hi : lo);
                 err += e * e;
             }
-            if (violations > 1) continue;
+            if (violations > 0) continue;
             float sigma = std::sqrt(err / 24.0f);
-            if (sigma > 0.2f * d) continue;
+            if (sigma > 0.15f * d) continue;
             float score = d / (sigma + 1.0f);
             if (!candValid_ || score > cand_.score) {
                 cand_ = Candidate{c, p, hi, lo, score};
@@ -799,9 +824,21 @@ private:
         st.lastSample = 0.0f;
         st.voiceErrs = 0;
         mbe_initMbeParms(&st.cur, &st.prev, &st.prevEnh);
+        st.seedSticky(n_);
     }
 
     void endCall(SlotState& st) {
+        // Don't drop trailing AMBE when EMB never completed — synthesize if clear.
+        if (!st.heldFrames.empty() && st.crypto() != Crypto::Encrypted) {
+            if (!st.lcKnown) {
+                st.seedSticky(n_);
+                if (!st.lcKnown) {
+                    st.lcKnown = true;
+                    st.lcPrivacy = false;
+                }
+            }
+            flushHeld(st);
+        }
         st.callActive = false;
         st.heldFrames.clear();
         st.embBits = 0;
@@ -812,6 +849,10 @@ private:
         st.radioId = lc.source;
         st.lcKnown = true;
         st.lcPrivacy = lc.privacy;
+        st.stickyTg = lc.talkgroup;
+        st.stickySrc = lc.source;
+        st.stickyPrivacy = lc.privacy;
+        st.stickyAt = n_;
         lcHits++;
     }
 
@@ -861,6 +902,11 @@ private:
                 st.heldFrames.erase(st.heldFrames.begin(),
                                     st.heldFrames.begin() + static_cast<long>(st.heldFrames.size() - kMaxHeldFrames));
             }
+            st.seedSticky(n_);
+            if (st.crypto() == Crypto::Clear) {
+                flushHeld(st);
+                return;
+            }
             return;
         }
         flushHeld(st);
@@ -906,11 +952,18 @@ private:
         } else if (burst >= 2 && burst <= 3 && st.embBits == 32 * (burst - 1)) {
             std::memcpy(st.emb + st.embBits, frag, 32);
             st.embBits += 32;
-        } else if (burst == 4 && st.embBits == 96) {
-            std::memcpy(st.emb + 96, frag, 32);
+        } else if (burst == 4 && st.embBits >= 96) {
+            if (st.embBits == 96) std::memcpy(st.emb + 96, frag, 32);
             st.embBits = 0;
             LinkControl lc;
-            if (decodeEmbeddedLc(st.emb, lc)) applyLc(st, lc);
+            if (decodeEmbeddedLc(st.emb, lc)) {
+                applyLc(st, lc);
+                flushHeld(st);
+            } else {
+                // Keep sticky / soft-clear path so voice continues even when checksum fails.
+                st.seedSticky(n_);
+                if (st.crypto() == Crypto::Clear) flushHeld(st);
+            }
         } else if (burst == 1) {
             // Late/odd B: restart rather than append onto a stale fragment.
             std::memcpy(st.emb, frag, 32);
