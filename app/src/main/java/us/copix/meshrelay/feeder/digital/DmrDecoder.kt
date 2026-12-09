@@ -19,11 +19,14 @@ class DmrDecoder {
             val rows = unpackDmrNative(pack)
             if (rows.isEmpty()) return idle("DMR idle")
             val sync = rows.any { it.sync }
-            val voiced = rows.filter { it.talkgroup > 0 && (it.pcm.isNotEmpty() || it.encrypted) }
+            val counters = stats()
+            val voiced = rows.filter { it.pcm.isNotEmpty() || it.encrypted || it.talkgroup != 0 }
             if (!sync && voiced.isEmpty()) {
-                return idle("DMR idle", stats())
+                return idle("DMR idle", counters)
             }
-            val calls = voiced.map { row ->
+            val unknownTg = voiced.filter { it.talkgroup == 0 && it.pcm.isNotEmpty() }
+            val routedVoice = voiced.filter { it.talkgroup != 0 && (it.pcm.isNotEmpty() || it.encrypted) }
+            val calls = routedVoice.map { row ->
                 DmrCall(
                     talkgroup = row.talkgroup.toString(),
                     timeslot = row.timeslot,
@@ -33,10 +36,12 @@ class DmrDecoder {
                     voiceErrs = row.voiceErrs,
                 )
             }
-            val primary = voiced.maxByOrNull { if (it.encrypted) 0 else it.pcm.size }
+            val primary = routedVoice.maxByOrNull { if (it.encrypted) 0 else it.pcm.size }
             val unrouted = primary != null && routes.none { routeMatches(it.first, primary.talkgroup) }
-            val errs = voiced.sumOf { it.voiceErrs }
+            val errs = routedVoice.sumOf { it.voiceErrs }
             val detail = when {
+                unknownTg.isNotEmpty() && primary == null ->
+                    "DMR voice, talkgroup unknown (${unknownTg.sumOf { it.pcm.size } * 1000 / 16000} ms)"
                 primary == null && sync -> "DMR sync · assembling voice"
                 primary == null -> "DMR idle"
                 primary.encrypted -> "DMR TG${primary.talkgroup} encrypted · voice held"
@@ -45,10 +50,11 @@ class DmrDecoder {
             }
             DmrScanResult(
                 calls = calls,
-                channelEnergy = if (sync || calls.isNotEmpty()) 1.0 else 0.0,
+                channelEnergy = if (sync || calls.isNotEmpty() || unknownTg.isNotEmpty()) 1.0 else 0.0,
                 detail = detail + if (unrouted) " (unrouted TG)" else "",
-                sync = sync || calls.isNotEmpty(),
-                counters = stats(),
+                sync = sync || calls.isNotEmpty() || unknownTg.isNotEmpty(),
+                counters = counters,
+                unknownTgVoiceMs = unknownTg.sumOf { it.pcm.size.toLong() * 1000 / 16000 },
             )
         } catch (_: UnsatisfiedLinkError) {
             // Host tests: sync-only Kotlin fallback
@@ -70,6 +76,14 @@ class DmrDecoder {
                 lcHits = raw.getOrElse(1) { 0 }.toLong(),
                 voiceErrs = raw.getOrElse(2) { 0 }.toLong(),
                 sliceRejects = raw.getOrElse(3) { 0 }.toLong(),
+                voiceSyncCount = raw.getOrElse(4) { 0 }.toLong(),
+                dataSyncCount = raw.getOrElse(5) { 0 }.toLong(),
+                framesSynth = raw.getOrElse(6) { 0 }.toLong(),
+                meanSliceErr = raw.getOrElse(7) { 0 } / 1000.0,
+                syncSpacingErr = raw.getOrElse(8) { 0 } / 100.0,
+                freqOffsetHz = raw.getOrElse(9) { 0 }.toDouble(),
+                unknownTgVoiceMs = raw.getOrElse(10) { 0 }.toLong(),
+                rfDb = raw.getOrElse(11) { -990 } / 10.0,
             )
         } catch (_: UnsatisfiedLinkError) {
             DmrCounters()
@@ -161,6 +175,14 @@ data class DmrCounters(
     val lcHits: Long = 0,
     val voiceErrs: Long = 0,
     val sliceRejects: Long = 0,
+    val voiceSyncCount: Long = 0,
+    val dataSyncCount: Long = 0,
+    val framesSynth: Long = 0,
+    val meanSliceErr: Double = 0.0,
+    val syncSpacingErr: Double = 0.0,
+    val freqOffsetHz: Double = 0.0,
+    val unknownTgVoiceMs: Long = 0,
+    val rfDb: Double = -99.0,
 )
 
 data class DmrScanResult(
@@ -169,6 +191,7 @@ data class DmrScanResult(
     val detail: String = "",
     val sync: Boolean = false,
     val counters: DmrCounters = DmrCounters(),
+    val unknownTgVoiceMs: Long = 0,
 )
 
 /** Host-only sync detector when JNI is unavailable. */

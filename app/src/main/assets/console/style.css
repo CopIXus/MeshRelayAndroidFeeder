@@ -34,8 +34,22 @@ body{font:15px/1.45 system-ui,Segoe UI,Roboto,sans-serif;background:var(--bg);co
 .tile.wide a{color:var(--text);text-decoration:none}
 .tile span{color:var(--muted);font-size:12px}
 .tile.ok b{color:var(--ok)}.tile.warn b{color:var(--warn)}.tile.bad b{color:var(--bad)}
-.bd{display:inline-block;padding:2px 8px;border-radius:999px;background:var(--card2);font-size:12px;font-weight:700}
+.bd{display:inline-block;padding:2px 8px;border-radius:999px;background:var(--card2);font-size:12px;font-weight:700;white-space:nowrap;min-width:4.75rem;text-align:center;overflow:hidden;text-overflow:ellipsis;vertical-align:middle;box-sizing:border-box}
 .bd.ok{background:#0f3d2e;color:var(--ok)}.bd.warn{background:#3d3210;color:var(--warn)}.bd.bad{background:#3d1515;color:var(--bad)}
+.state-detail{font-size:11px;color:var(--muted);font-weight:500;line-height:1.2;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nmcell .nm{font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nmcell .meta{font-size:11px;color:var(--muted);font-weight:500;line-height:1.2;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+table td{vertical-align:middle;white-space:nowrap}
+table td.nmcell{vertical-align:middle;padding-top:8px;padding-bottom:8px;white-space:normal;min-width:9.5rem;max-width:16rem}
+table.livech{table-layout:fixed}
+table.livech th,table.livech td{overflow:hidden;text-overflow:ellipsis}
+table.livech th.num,table.livech td.num{width:3.4rem;text-align:right;font-variant-numeric:tabular-nums}
+table.livech th.mesh,table.livech td.mesh{width:2.6rem;text-align:center}
+table.livech th.qual,table.livech td.qual{width:3.6rem}
+table.livech th.traf,table.livech td.traf{width:auto}
+table.livech th.st,table.livech td.st{width:5.6rem;text-align:center}
+table.livech td.st .bd{max-width:100%}
+table.livech td.traf .ch-wf{width:100%;min-width:7rem}
 .rxstrip{display:flex;flex-wrap:wrap;gap:8px}
 .rxchip{background:var(--card2);border-radius:10px;padding:8px 10px;min-width:140px}
 .rxchip b{display:block}.rxchip em{color:var(--muted);font-style:normal;font-size:12px}
@@ -58,11 +72,15 @@ input.field-saved,select.field-saved,textarea.field-saved{border-color:#34d399;b
 .audiostage{background:var(--card2);border-radius:10px;padding:10px}
 .audiostage b{display:block}
 .audiostage em{color:var(--muted);font-style:normal;font-size:12px;display:block;margin-top:4px}
+.diag{margin-top:14px;padding:10px 12px;background:var(--card2);border-radius:10px}
+.diag summary{cursor:pointer;font-weight:600;color:var(--muted)}
+.diag[open] summary{margin-bottom:10px}
 .audiolog{background:var(--field);border-radius:10px;padding:10px;max-height:180px;overflow:auto;white-space:pre-wrap;font:12px/1.4 ui-monospace,Consolas,monospace;margin:8px 0 14px}
 .ch-parked{margin:10px 0 4px;display:grid;gap:10px}
 .ch-parked-group h4{margin:0 0 6px;font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
 .ch-parked-row{display:flex;flex-wrap:wrap;gap:6px}
-.ch-mini{display:inline-flex;flex-direction:column;gap:1px;max-width:100%;padding:5px 10px;border-radius:999px;font-size:12px;line-height:1.25;border:1px solid transparent}
+.ch-mini{display:inline-flex;flex-direction:column;gap:1px;max-width:100%;padding:5px 10px;border-radius:999px;font-size:12px;line-height:1.25;border:1px solid transparent;min-width:0}
+.ch-mini b,.ch-mini em{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:16rem}
 .ch-mini b{font-weight:700;font-size:12px}
 .ch-mini em{font-style:normal;font-size:11px;opacity:.85}
 .ch-mini.disabled{background:#1a222d;color:#8b98a8;border-color:#2a3545}

@@ -118,6 +118,8 @@ data class DigitalRoute(
 data class RadioSystem(
     val id: String = "",
     val name: String = "",
+    /** Optional fallback channel when voice arrives on an unknown talkgroup. Off when blank. */
+    @SerialName("default_channel_id") val defaultChannelId: String = "",
     val protocol: String = "dmr",
     val kind: String = "conventional",
     @SerialName("frequencies_mhz") val frequenciesMhz: List<Double> = emptyList(),

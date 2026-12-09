@@ -31,6 +31,13 @@ interface SdrTuner {
     fun rateMsps(): Double = sampleRateHz() / 1e6
     /** Queued IQ chunks waiting for the demod tick. */
     fun queueDepth(): Int = 0
+    /** Percent of expected samples missing (delivered vs configured rate). */
+    fun lossPercent(): Double {
+        val want = rateMsps()
+        val got = liveMsps()
+        if (want <= 0.0 || got <= 0.0) return 0.0
+        return ((1.0 - got / want) * 100.0).coerceAtLeast(0.0)
+    }
 }
 
 class SimulatedTuner(

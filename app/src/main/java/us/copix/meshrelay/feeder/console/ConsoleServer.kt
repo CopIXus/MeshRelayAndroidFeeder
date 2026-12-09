@@ -129,6 +129,35 @@ class ConsoleServer(
             }
             path == "/api/system" && session.method == Method.GET ->
                 jsonOk(engine.snapshot().system)
+            path == "/api/capture" && session.method == Method.GET -> {
+                val q = session.parms
+                val channel = q["channel"].orEmpty().ifBlank { q["channelId"].orEmpty() }
+                val secs = q["secs"]?.toIntOrNull()?.coerceIn(1, 180) ?: 60
+                if (channel.isBlank()) {
+                    newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "channel required")
+                } else {
+                    val wav = engine.captureWav(channel, secs)
+                    if (wav == null) {
+                        newFixedLengthResponse(
+                            Response.Status.NOT_FOUND,
+                            MIME_PLAINTEXT,
+                            "no capture for $channel — wait for IQ/audio then retry",
+                        )
+                    } else {
+                        val resp = newFixedLengthResponse(
+                            Response.Status.OK,
+                            "audio/wav",
+                            ByteArrayInputStream(wav),
+                            wav.size.toLong(),
+                        )
+                        resp.addHeader(
+                            "Content-Disposition",
+                            "attachment; filename=\"capture-${channel}-${secs}s.wav\"",
+                        )
+                        resp
+                    }
+                }
+            }
             else -> newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "not found")
         }
     }

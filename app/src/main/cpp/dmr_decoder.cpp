@@ -30,8 +30,10 @@
  * symbol timing and 4FSK levels -> burst slicing (+3,+1,-1,-3 -> dibits 1,0,2,3).
  */
 
+#ifndef HOST_DMR_REPLAY
 #include <jni.h>
 #include <android/log.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -47,10 +49,13 @@ extern "C" {
 #include "mbelib.h"
 }
 
+#ifndef HOST_DMR_REPLAY
 #include "object_registry.h"
-
 #define LOG_TAG "DmrNative"
 #define ALOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#else
+#define ALOGI(...) ((void)0)
+#endif
 
 namespace {
 
@@ -379,15 +384,19 @@ public:
 
         d2_ = std::max(1, static_cast<int>(r1 / kDemodRate));
         r2_ = r1 / d2_;
-        int taps = static_cast<int>(std::ceil(3.3 * r1 / 5000.0)) | 1;
-        taps = std::max(15, std::min(129, taps));
+        // Channel filter ~5.1 kHz pass / 6.5 kHz stop (SDRTrunk DMRDecoder parity).
+        int taps = static_cast<int>(std::ceil(3.3 * r1 / 2800.0)) | 1;
+        taps = std::max(21, std::min(161, taps));
         taps_.resize(static_cast<size_t>(taps));
-        const double fc = 6500.0 / r1;
+        const double fPass = 5100.0 / r1;
+        const double fStop = 6500.0 / r1;
         const int mid = taps / 2;
         double sum = 0.0;
         for (int i = 0; i < taps; ++i) {
             int k = i - mid;
+            double fc = 0.5 * (fPass + fStop);
             double s = (k == 0) ? 2.0 * fc : std::sin(2.0 * kPi * fc * k) / (kPi * k);
+            // Raised-cosine taper across the transition band.
             double w = 0.54 - 0.46 * std::cos(2.0 * kPi * i / (taps - 1));
             taps_[static_cast<size_t>(i)] = static_cast<float>(s * w);
             sum += s * w;
@@ -482,6 +491,16 @@ private:
         float det = (dot == 0.0f && cross == 0.0f) ? 0.0f : std::atan2(cross, dot);
         float hz = static_cast<float>(det * r2_ / (2.0 * kPi));
 
+        const double p = static_cast<double>(yr) * yr + static_cast<double>(yi) * yi;
+        rfPow_ = rfPow_ * 0.995 + p * 0.005;
+        const bool strong = rfFloor_ > 0.0 && rfPow_ > rfFloor_ * 4.0;
+        if (!strong) {
+            if (rfFloor_ <= 0.0) rfFloor_ = rfPow_;
+            else rfFloor_ = rfFloor_ * 0.998 + rfPow_ * 0.002;
+        }
+        rfDb_ = static_cast<float>(
+            10.0 * std::log10(std::max(rfPow_, 1e-18) / std::max(rfFloor_, 1e-18)));
+
         tNext_ -= 1.0;
         while (tNext_ <= 0.0) {
             float frac = static_cast<float>(1.0 + tNext_);
@@ -511,6 +530,12 @@ private:
     double step48_ = 1.0;
     double tNext_ = 0.0;
     float prevHz_ = 0.0f;
+    double rfPow_ = 0.0;
+    double rfFloor_ = 0.0;
+    float rfDb_ = -99.0f;
+
+public:
+    float rfDb() const { return rfDb_; }
 };
 
 // ---------------------------------------------------------------------------
@@ -592,17 +617,35 @@ class DmrDecoder {
 public:
     std::mutex mu;
     int64_t syncCount = 0;
+    int64_t voiceSyncCount = 0;
+    int64_t dataSyncCount = 0;
     int64_t lcHits = 0;
     int64_t voiceErrsTotal = 0;
     int64_t sliceRejects = 0;
+    int64_t framesSynth = 0;
+    double sliceErrAccum = 0.0;
+    int64_t sliceErrN = 0;
+    double syncSpacingErrAccum = 0.0;
+    int64_t syncSpacingN = 0;
+    double freqOffsetHz = 0.0;
+    int64_t unknownTgVoiceSamples = 0;
+    double rfPow = 0.0;
+    double rfFloor = 0.0;
+    float rfDb = -99.0f;
 
     void process(const float* iq, int floats, double fs, double offsetHz) {
         if (!(fs > 0.0)) return;
         if (!configured_ || !fe_.matches(fs, offsetHz)) reset(fs, offsetHz);
         fe_.process(iq, floats / 2, [this](float hz) { onSample(hz); });
+        rfDb = fe_.rfDb();
+        rfPow = 0.0;
+        rfFloor = 0.0;
     }
 
+    std::vector<CallRow> lastRows_;
+
     void collect(std::vector<CallRow>& rows) {
+        rows.clear();
         int sync = (lastSync_ >= 0 && n_ - lastSync_ < kSyncHang) ? 1 : 0;
         for (int s = 0; s < 2; ++s) {
             SlotState& st = slots_[s];
@@ -618,6 +661,7 @@ public:
             st.voiceErrs = 0;
             bool release = st.talkgroup != 0 || !st.callActive || st.pcm.size() >= kMaxHeldPcm;
             if (release && !st.pcm.empty()) {
+                if (st.talkgroup == 0) unknownTgVoiceSamples += static_cast<int64_t>(st.pcm.size());
                 row.pcm.swap(st.pcm);
                 st.pcm.clear();
             }
@@ -628,6 +672,7 @@ public:
             idle.sync = sync;
             rows.push_back(std::move(idle));
         }
+        lastRows_ = rows; // keep PCM alive for dmr_core_collect pointers
     }
 
 private:
@@ -641,18 +686,22 @@ private:
         events_.clear();
         bsRefValid_ = false;
         bsVote_ = 0;
+        flywheelValid_ = false;
+        flywheelMisses_ = 0;
+        rrcReady_ = false;
+        rrc_.clear();
+        rrcHist_.clear();
+        rrcPos_ = 0;
         for (auto& s : slots_) s = SlotState();
         std::memset(ring_, 0, sizeof(ring_));
-        x1_ = x2_ = 0.0f;
     }
 
     float at(int64_t idx) const { return ring_[idx & kRingMask]; }
 
     void onSample(float hz) {
-        // 3-tap smoothing approximates integrate-and-dump around the symbol center.
-        float y = (hz + x1_ + x2_) * (1.0f / 3.0f);
-        x2_ = x1_;
-        x1_ = hz;
+        // Root-raised-cosine matched filter (α=0.2, 6-symbol span) at 10 sps.
+        // Replaces the old 3-tap average for SDRTrunk SoftSymbolProcessor parity.
+        float y = rrcFilter(hz);
         ring_[n_ & kRingMask] = y;
         const int64_t c = n_;
         n_++;
@@ -663,7 +712,76 @@ private:
             holdoff_ = cand_.ref + 20 * kSps;
             onSync(cand_.ref, cand_.pattern, cand_.hi, cand_.lo);
         }
+        // Coast through one missed voice-A sync: if a call is active and the next
+        // expected A burst is overdue without a sync, schedule from the flywheel.
+        maybeFlywheel(c);
         if (!events_.empty()) runDueEvents();
+    }
+
+    float rrcFilter(float x) {
+        if (!rrcReady_) {
+            // 61 taps = 6 symbols * 10 sps + 1; α = 0.2.
+            const int taps = 61;
+            const int mid = taps / 2;
+            const double alpha = 0.2;
+            const double T = kSps;
+            rrc_.assign(static_cast<size_t>(taps), 0.0f);
+            double sum = 0.0;
+            for (int i = 0; i < taps; ++i) {
+                double t = (i - mid) / T;
+                double h;
+                if (std::fabs(t) < 1e-9) {
+                    h = (1.0 + alpha * (4.0 / kPi - 1.0));
+                } else if (std::fabs(std::fabs(t) - 1.0 / (4.0 * alpha)) < 1e-9) {
+                    const double a = alpha;
+                    h = (a / std::sqrt(2.0)) *
+                        ((1.0 + 2.0 / kPi) * std::sin(kPi / (4.0 * a)) +
+                         (1.0 - 2.0 / kPi) * std::cos(kPi / (4.0 * a)));
+                } else {
+                    const double num = std::sin(kPi * t * (1.0 - alpha)) +
+                                       4.0 * alpha * t * std::cos(kPi * t * (1.0 + alpha));
+                    const double den = kPi * t * (1.0 - (4.0 * alpha * t) * (4.0 * alpha * t));
+                    h = num / den;
+                }
+                rrc_[static_cast<size_t>(i)] = static_cast<float>(h);
+                sum += h;
+            }
+            for (auto& v : rrc_) v = static_cast<float>(v / sum);
+            rrcHist_.assign(static_cast<size_t>(taps * 2), 0.0f);
+            rrcPos_ = 0;
+            rrcReady_ = true;
+        }
+        const int taps = static_cast<int>(rrc_.size());
+        rrcHist_[static_cast<size_t>(rrcPos_)] = x;
+        rrcHist_[static_cast<size_t>(rrcPos_ + taps)] = x;
+        rrcPos_ = (rrcPos_ + 1) % taps;
+        const float* h = rrc_.data();
+        const float* s = rrcHist_.data() + rrcPos_;
+        float y = 0.0f;
+        for (int k = 0; k < taps; ++k) y += h[k] * s[k];
+        return y;
+    }
+
+    void maybeFlywheel(int64_t c) {
+        if (!flywheelValid_) return;
+        // Expected next voice-A sync ~360 ms after previous A (6 bursts * 60 ms).
+        const int64_t due = flywheelRef_ + 6LL * kSlotSpacing;
+        if (c < due + kBurstAfter) return;
+        if (lastSync_ >= flywheelRef_) {
+            // A real sync arrived; advance flywheel from it.
+            if (lastSync_ >= due - kHalfSpacing) {
+                flywheelRef_ = lastSync_;
+            }
+            return;
+        }
+        // Missed voice-A: coast one superframe using last levels.
+        flywheelMisses_++;
+        if (flywheelMisses_ > 1) {
+            flywheelValid_ = false;
+            return;
+        }
+        onSync(due, flywheelPattern_, flywheelHi_, flywheelLo_);
+        flywheelRef_ = due;
     }
 
     struct Candidate {
@@ -702,12 +820,49 @@ private:
                 float e = v[j] - (pat.sign[j] > 0 ? hi : lo);
                 err += e * e;
             }
+            // Accepted sync must be sliceable: zero violations and tight sigma.
             if (violations > 0) continue;
             float sigma = std::sqrt(err / 24.0f);
-            if (sigma > 0.15f * d) continue;
-            float score = d / (sigma + 1.0f);
-            if (!candValid_ || score > cand_.score) {
-                cand_ = Candidate{c, p, hi, lo, score};
+            if (sigma > 0.12f * d) continue;
+            // Sub-sample timing: try ±1 sample around the candidate for better score.
+            int64_t bestRef = c;
+            float bestScore = d / (sigma + 1.0f);
+            float bestHi = hi, bestLo = lo;
+            for (int dOff = -1; dOff <= 1; dOff += 2) {
+                float vv[24];
+                float tot = 0.0f;
+                for (int j = 0; j < 24; ++j) {
+                    vv[j] = at(c + dOff - static_cast<int64_t>(kSps) * (23 - j));
+                    tot += vv[j];
+                }
+                float sp = 0.0f;
+                for (int j = 0; j < 24; ++j) if (pat.sign[j] > 0) sp += vv[j];
+                float h2 = sp / pat.nPlus;
+                float l2 = (tot - sp) / (24 - pat.nPlus);
+                float d2 = h2 - l2;
+                if (d2 < kMinSyncDev || d2 > kMaxSyncDev) continue;
+                float mid2 = 0.5f * (h2 + l2);
+                float margin2 = 0.28f * d2;
+                int viol2 = 0;
+                float err2 = 0.0f;
+                for (int j = 0; j < 24; ++j) {
+                    if ((vv[j] - mid2) * pat.sign[j] < margin2) viol2++;
+                    float e = vv[j] - (pat.sign[j] > 0 ? h2 : l2);
+                    err2 += e * e;
+                }
+                if (viol2 > 0) continue;
+                float sig2 = std::sqrt(err2 / 24.0f);
+                if (sig2 > 0.12f * d2) continue;
+                float sc = d2 / (sig2 + 1.0f);
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    bestRef = c + dOff;
+                    bestHi = h2;
+                    bestLo = l2;
+                }
+            }
+            if (!candValid_ || bestScore > cand_.score) {
+                cand_ = Candidate{bestRef, p, bestHi, bestLo, bestScore};
                 candValid_ = true;
             }
         }
@@ -724,9 +879,21 @@ private:
     void onSync(int64_t ref, int patternIdx, float hi, float lo) {
         const SyncPattern& pat = kPatterns[patternIdx];
         syncCount++;
+        if (pat.voice) voiceSyncCount++;
+        else dataSyncCount++;
+        if (lastSync_ >= 0) {
+            double spacing = static_cast<double>(ref - lastSync_);
+            // Expected BS alternation is half-slot (30 ms); same-slot is 60 ms.
+            double nearest = (std::fabs(spacing - kHalfSpacing) < std::fabs(spacing - kSlotSpacing))
+                                 ? static_cast<double>(kHalfSpacing)
+                                 : static_cast<double>(kSlotSpacing);
+            syncSpacingErrAccum += spacing - nearest;
+            syncSpacingN++;
+        }
         lastSync_ = ref;
         float mid = 0.5f * (hi + lo);
         float half = 0.5f * (hi - lo);
+        freqOffsetHz = mid; // discriminator mid ≈ residual carrier offset
 
         int slot = pat.slot;
         if (pat.bs) {
@@ -766,8 +933,27 @@ private:
         events_.push_back(BurstEvent{ref, slot, pat.voice ? 0 : -1, mid, half});
         if (pat.voice) {
             for (int k = 1; k <= 5; ++k) {
-                events_.push_back(BurstEvent{ref + static_cast<int64_t>(kSlotSpacing) * k, slot, k, 0.0f, 0.0f});
+                // Predicted B-F bursts: refine timing ±2 samples around nominal spacing
+                // instead of blind 60 ms (SDRTrunk SoftSymbolProcessor style).
+                int64_t nominal = ref + static_cast<int64_t>(kSlotSpacing) * k;
+                int64_t best = nominal;
+                float bestPower = 0.0f;
+                for (int off = -2; off <= 2; ++off) {
+                    int64_t idx = nominal + off;
+                    float v = std::fabs(at(idx) - mid);
+                    if (v > bestPower) {
+                        bestPower = v;
+                        best = idx;
+                    }
+                }
+                events_.push_back(BurstEvent{best, slot, k, mid, half});
             }
+            flywheelRef_ = ref;
+            flywheelPattern_ = patternIdx;
+            flywheelHi_ = hi;
+            flywheelLo_ = lo;
+            flywheelMisses_ = 0;
+            flywheelValid_ = true;
         }
     }
 
@@ -799,8 +985,11 @@ private:
             static const float kLevel[4] = {1.0f / 3.0f, 1.0f, -1.0f / 3.0f, -1.0f};
             errSum += std::fabs((at(idx) - mid) / half - kLevel[d]);
         }
+        const float meanErr = errSum / 132.0f;
+        sliceErrAccum += meanErr;
+        sliceErrN++;
         // Predicted bursts are scheduled blind; noise after an unkey slices with large error.
-        if (ev.burst > 0 && errSum / 132.0f > kMaxSliceError) {
+        if (ev.burst > 0 && meanErr > kMaxSliceError) {
             sliceRejects++;
             return;
         }
@@ -972,6 +1161,7 @@ private:
     }
 
     void synthesize(SlotState& st, const uint8_t* bits72) {
+        framesSynth++;
         char fr[4][24];
         char ambeD[49];
         char errStr[64];
@@ -999,13 +1189,21 @@ private:
     FrontEnd fe_;
     bool configured_ = false;
     float ring_[kRingSize] = {};
-    float x1_ = 0.0f, x2_ = 0.0f;
+    std::vector<float> rrc_;
+    std::vector<float> rrcHist_;
+    int rrcPos_ = 0;
+    bool rrcReady_ = false;
     int64_t n_ = 0;
     int64_t lastSync_ = -1;
     Candidate cand_{};
     bool candValid_ = false;
     int64_t holdoff_ = 0;
     std::vector<BurstEvent> events_;
+    bool flywheelValid_ = false;
+    int64_t flywheelRef_ = 0;
+    int flywheelPattern_ = 0;
+    float flywheelHi_ = 0.0f, flywheelLo_ = 0.0f;
+    int flywheelMisses_ = 0;
     bool bsRefValid_ = false;
     int64_t bsRef_ = 0;
     int bsRefSlot_ = 0;
@@ -1013,6 +1211,7 @@ private:
     SlotState slots_[2];
 };
 
+#ifndef HOST_DMR_REPLAY
 ObjectRegistry<DmrDecoder> gDecoders;
 
 jobjectArray runDecoder(JNIEnv* env, DmrDecoder* dec, jfloatArray iq, double fs, double offsetHz) {
@@ -1058,9 +1257,72 @@ jobjectArray runDecoder(JNIEnv* env, DmrDecoder* dec, jfloatArray iq, double fs,
     }
     return out;
 }
+#endif  // !HOST_DMR_REPLAY
 
 }  // namespace
 
+#include "dmr_core.h"
+
+extern "C" DmrCore* dmr_core_create(void) {
+    return reinterpret_cast<DmrCore*>(new DmrDecoder());
+}
+
+extern "C" void dmr_core_destroy(DmrCore* d) {
+    delete reinterpret_cast<DmrDecoder*>(d);
+}
+
+extern "C" void dmr_core_process(DmrCore* d, const float* iq, int floats, double sample_rate,
+                                 double offset_hz) {
+    auto* dec = reinterpret_cast<DmrDecoder*>(d);
+    if (!dec || !iq || floats < 2) return;
+    std::lock_guard<std::mutex> lock(dec->mu);
+    dec->process(iq, floats, sample_rate, offset_hz);
+}
+
+extern "C" int dmr_core_stats(DmrCore* d, DmrCoreStats* out) {
+    if (!d || !out) return -1;
+    auto* dec = reinterpret_cast<DmrDecoder*>(d);
+    std::lock_guard<std::mutex> lock(dec->mu);
+    out->sync_count = dec->syncCount;
+    out->voice_sync_count = dec->voiceSyncCount;
+    out->data_sync_count = dec->dataSyncCount;
+    out->lc_hits = dec->lcHits;
+    out->voice_errs = dec->voiceErrsTotal;
+    out->slice_rejects = dec->sliceRejects;
+    out->frames_synth = dec->framesSynth;
+    out->mean_slice_err = dec->sliceErrN > 0 ? dec->sliceErrAccum / dec->sliceErrN : 0.0;
+    out->sync_spacing_err =
+        dec->syncSpacingN > 0 ? dec->syncSpacingErrAccum / dec->syncSpacingN : 0.0;
+    out->freq_offset_hz = dec->freqOffsetHz;
+    out->unknown_tg_voice_ms = dec->unknownTgVoiceSamples * 1000 / 16000;
+    out->rf_db = dec->rfDb;
+    return 0;
+}
+
+extern "C" int dmr_core_collect(DmrCore* d, DmrCoreCall* out, int max_calls) {
+    if (!d || !out || max_calls < 1) return 0;
+    auto* dec = reinterpret_cast<DmrDecoder*>(d);
+    {
+        std::lock_guard<std::mutex> lock(dec->mu);
+        std::vector<CallRow> rows;
+        dec->collect(rows);
+    }
+    const auto& rows = dec->lastRows_;
+    int n = static_cast<int>(std::min(rows.size(), static_cast<size_t>(max_calls)));
+    for (int i = 0; i < n; ++i) {
+        out[i].talkgroup = rows[static_cast<size_t>(i)].talkgroup;
+        out[i].timeslot = rows[static_cast<size_t>(i)].timeslot;
+        out[i].radio_id = rows[static_cast<size_t>(i)].radioId;
+        out[i].encrypted = rows[static_cast<size_t>(i)].encrypted;
+        out[i].sync = rows[static_cast<size_t>(i)].sync;
+        out[i].voice_errs = rows[static_cast<size_t>(i)].voiceErrs;
+        out[i].pcm = rows[static_cast<size_t>(i)].pcm.data();
+        out[i].pcm_samples = static_cast<int>(rows[static_cast<size_t>(i)].pcm.size());
+    }
+    return n;
+}
+
+#ifndef HOST_DMR_REPLAY
 extern "C" JNIEXPORT jobjectArray JNICALL
 Java_us_copix_meshrelay_feeder_digital_DmrDecoder_nativeProcess(
         JNIEnv* env, jobject thiz, jfloatArray iq, jdouble sampleRate, jdouble offsetHz) {
@@ -1070,16 +1332,33 @@ Java_us_copix_meshrelay_feeder_digital_DmrDecoder_nativeProcess(
 extern "C" JNIEXPORT jintArray JNICALL
 Java_us_copix_meshrelay_feeder_digital_DmrDecoder_nativeStats(JNIEnv* env, jobject thiz) {
     DmrDecoder* dec = gDecoders.get(env, thiz);
-    jint vals[4] = {0, 0, 0, 0};
+    // [0] sync [1] lcHits [2] voiceErrs [3] sliceRejects
+    // [4] voiceSync [5] dataSync [6] framesSynth
+    // [7] meanSliceErr*1000 [8] syncSpacingErr*100 [9] freqOffsetHz
+    // [10] unknownTgVoiceMs [11] rfDb*10
+    jint vals[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -990};
     if (dec) {
         std::lock_guard<std::mutex> lock(dec->mu);
         vals[0] = static_cast<jint>(std::min<int64_t>(dec->syncCount, INT32_MAX));
         vals[1] = static_cast<jint>(std::min<int64_t>(dec->lcHits, INT32_MAX));
         vals[2] = static_cast<jint>(std::min<int64_t>(dec->voiceErrsTotal, INT32_MAX));
         vals[3] = static_cast<jint>(std::min<int64_t>(dec->sliceRejects, INT32_MAX));
+        vals[4] = static_cast<jint>(std::min<int64_t>(dec->voiceSyncCount, INT32_MAX));
+        vals[5] = static_cast<jint>(std::min<int64_t>(dec->dataSyncCount, INT32_MAX));
+        vals[6] = static_cast<jint>(std::min<int64_t>(dec->framesSynth, INT32_MAX));
+        vals[7] = dec->sliceErrN > 0
+                      ? static_cast<jint>(std::lround(dec->sliceErrAccum / dec->sliceErrN * 1000.0))
+                      : 0;
+        vals[8] = dec->syncSpacingN > 0
+                      ? static_cast<jint>(std::lround(dec->syncSpacingErrAccum / dec->syncSpacingN * 100.0))
+                      : 0;
+        vals[9] = static_cast<jint>(std::lround(dec->freqOffsetHz));
+        vals[10] = static_cast<jint>(
+            std::min<int64_t>(dec->unknownTgVoiceSamples * 1000 / 16000, INT32_MAX));
+        vals[11] = static_cast<jint>(std::lround(dec->rfDb * 10.0f));
     }
-    jintArray out = env->NewIntArray(4);
-    env->SetIntArrayRegion(out, 0, 4, vals);
+    jintArray out = env->NewIntArray(12);
+    env->SetIntArrayRegion(out, 0, 12, vals);
     return out;
 }
 
@@ -1122,3 +1401,4 @@ Java_us_copix_meshrelay_feeder_digital_DmrDecoder_nativeScan(
     }
     return env->NewIntArray(0);
 }
+#endif  // !HOST_DMR_REPLAY

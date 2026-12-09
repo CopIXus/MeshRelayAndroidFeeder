@@ -147,7 +147,50 @@ function sdrTile(usb) {
   return ['bad', 'SDR', '0 USB', 'plug in a stick (OTG + powered hub)'];
 }
 
-const WF_COLORS = ['#1a1f28', '#2a364a', '#3dd68c'];
+// Legend: dark idle · blue heard · green open (must match index.html hint).
+const WF_COLORS = ['#1a1f28', '#3b82f6', '#3dd68c'];
+
+/**
+ * Short pill labels keep row height stable. Longer why-text goes in `detail`
+ * under the channel name (small muted line), not inside the pill.
+ */
+function liveState(c) {
+  if (!c.enabled || c.status === 'disabled' || c.stage === 'disabled') {
+    return { label: 'Disabled', cls: 'bad', detail: '' };
+  }
+  if (!c.receiver_id || /needs another|no receiver|No stick|Out of band/i.test(String(c.status || '') + ' ' + String(c.fault || ''))) {
+    return { label: 'No stick', cls: 'warn', detail: (c.fault || 'needs another stick') };
+  }
+  if (c.stage === 'sending' || (c.tone_open && c.session_online) || (c.tone_open && (c.frames_sent || 0) > 0 && (c.last_sent_age_ms || 99999) < 2000)) {
+    return { label: 'Sending', cls: 'ok', detail: '' };
+  }
+  if (c.tone_open || c.stage === 'receiving' || c.digital_sync) {
+    return { label: 'Receiving', cls: 'ok', detail: '' };
+  }
+  if (c.carrier && !c.tone_open && String(c.tone_type || 'none').toLowerCase() !== 'none') {
+    return { label: 'Signal', cls: 'warn', detail: 'tone mismatch' };
+  }
+  if (c.carrier || (c.stage && String(c.stage).indexOf('carrier') >= 0)) {
+    return { label: 'Signal', cls: 'warn', detail: 'tone mismatch' };
+  }
+  return { label: 'Idle', cls: '', detail: '' };
+}
+
+function qualityLabel(q) {
+  const s = String(q || '—');
+  if (/clear/i.test(s)) return 'Clear';
+  if (/choppy|usb|drop/i.test(s)) return 'Choppy';
+  if (/noisy|encrypt/i.test(s)) return 'Noisy';
+  if (s === '—' || !s) return '—';
+  if (/clear|choppy|noisy/i.test(s)) return s;
+  return '—';
+}
+
+function rfLabel(c, withUnit) {
+  if (c.rf_db == null || c.rf_db <= -90) return '—';
+  const n = Number(c.rf_db).toFixed(1);
+  return withUnit ? (n + ' dB') : n;
+}
 
 function paintSpark(canvas, traf) {
   if (!canvas) return;
@@ -270,36 +313,22 @@ function partitionChannels(chans) {
   return { active, disabled, needs };
 }
 
-function renderAudio(st) {
+function renderDiagnostics(st) {
   const audio = st.audio || {};
-  const stages = audio.channels || st.channels || [];
-  const parts = partitionChannels(stages);
-  const box = $('audioStages');
-  if (box) {
-    box.innerHTML = parts.active.length
-      ? parts.active.map((c) => {
-          const cls = stageBadgeClass(c.stage);
-          const sess = c.session_online ? 'session online' : (c.session_error || 'no session');
-          const sent = (c.frames_sent != null) ? (' · sent ' + c.frames_sent) : '';
-          const drop = (c.frames_dropped) ? (' · drop ' + c.frames_dropped) : '';
-          const age = (c.last_sent_age_ms != null && c.last_sent_age_ms >= 0)
-            ? (' · last send ' + Math.round(c.last_sent_age_ms / 1000) + 's ago')
-            : '';
-          return `<div class="audiostage"><b>${esc(c.name || c.id)} · <span class="bd ${cls}">${esc(c.stage || 'idle')}</span></b>` +
-            `<em>${esc(channelFreqToneLabel(c))} · ${esc(c.detail || c.stage_detail || '')}${c.digital ? ' · digital' : ' · analog'} · ${esc(sess)}${sent}${drop}${age}</em></div>`;
-        }).join('')
-      : '<span class="hint">No active channels.</span>';
-  }
-  renderParkedPills($('audioParked'), parts);
   const reps = (audio.repeaters || (st.digital && st.digital.repeaters) || []);
   const repBox = $('audioRepeaters');
   if (repBox) {
     repBox.innerHTML = reps.length
       ? reps.map((r) =>
           `<div class="rxchip"><b>${Number(r.receive_mhz || 0).toFixed(4)} MHz · <span class="bd ${r.sync ? 'ok' : ''}">${r.sync ? 'sync' : 'idle'}</span></b>` +
-          `<em>${esc(r.detail || '')} · TG ${esc(r.last_talkgroup || '—')} · syncs ${r.sync_count || 0} · LC ${r.lc_hits || 0} · errs ${r.voice_errs || 0} · slice ${r.slice_rejects || 0} · ${r.decode_us || 0} µs</em></div>`
+          `<em>${esc(r.detail || '')} · TG ${esc(r.last_talkgroup || '—')} · syncs ${r.sync_count || 0}` +
+          (r.voice_sync_count != null ? ` · V ${r.voice_sync_count}` : '') +
+          (r.data_sync_count != null ? ` · D ${r.data_sync_count}` : '') +
+          ` · LC ${r.lc_hits || 0} · errs ${r.voice_errs || 0} · slice ${r.slice_rejects || 0}` +
+          (r.rf_db != null && r.rf_db > -90 ? ` · ${Number(r.rf_db).toFixed(1)} dB` : '') +
+          ` · ${r.decode_us || 0} µs</em></div>`
         ).join('')
-      : '';
+      : '<span class="hint">No DMR sites.</span>';
   }
   const log = $('audioLog');
   if (log) {
@@ -366,24 +395,52 @@ function renderChannels(chans) {
     cards.dataset.sig = sig;
     cards.innerHTML = active.length ? active.map((c) =>
       `<div class="chcard" data-id="${esc(c.id)}"><div class="top"><b></b><span class="bd"></span></div>` +
-      `<div class="hint"></div><div class="ch-fault hide"></div>` +
+      `<div class="hint"></div><div class="state-detail hide"></div><div class="ch-fault hide"></div>` +
       `<canvas class="ch-wf" data-ch="${esc(c.id)}" width="320" height="28" aria-hidden="true"></canvas></div>`
     ).join('') : '<p class="hint">No active channels.</p>';
-    table.innerHTML = '<table><thead><tr><th>Name</th><th>MHz</th><th>Tone</th><th>Status</th><th>Stage</th><th>Calls</th><th>Unit</th><th>Quality</th><th>Receiver</th><th>Traffic</th></tr></thead><tbody>' +
+    table.innerHTML = '<table class="livech"><thead><tr>' +
+      '<th class="nm">Name</th><th class="num">Calls</th><th class="num">dB</th><th class="num">Last</th>' +
+      '<th class="mesh">Mesh</th><th class="qual">Qual</th><th class="traf">Traffic</th><th class="st">State</th>' +
+      '</tr></thead><tbody>' +
       active.map((c) =>
-        `<tr data-id="${esc(c.id)}"><td class="nm"></td><td class="mhz"></td><td class="tone"></td><td><span class="bd"></span></td>` +
-        `<td class="stage"></td><td class="calls"></td><td class="unit"></td><td class="qual"></td><td class="rx"></td>` +
-        `<td><div class="ch-fault hide"></div><canvas class="ch-wf" data-ch="${esc(c.id)}" width="220" height="18" aria-hidden="true"></canvas></td></tr>`
+        `<tr data-id="${esc(c.id)}">` +
+        `<td class="nmcell"><div class="nm"></div><div class="meta"></div><div class="state-detail hide"></div></td>` +
+        `<td class="calls num"></td><td class="sig num"></td><td class="heard num"></td>` +
+        `<td class="mesh"></td><td class="qual"></td>` +
+        `<td class="traf"><div class="ch-fault hide"></div><canvas class="ch-wf" data-ch="${esc(c.id)}" width="220" height="18" aria-hidden="true"></canvas></td>` +
+        `<td class="st"><span class="bd"></span></td></tr>`
       ).join('') + '</tbody></table>';
   }
   active.forEach((c) => {
+    const st = liveState(c);
+    const meshOnline = c.session_online || false;
+    const tgBit = (c.digital && c.last_talkgroup) ? ('TG ' + c.last_talkgroup) : '';
+    const metaBits = [
+      channelMhzLabel(c).replace(/ MHz$/i, ''),
+      channelToneLabel(c),
+      tgBit,
+    ].filter(Boolean);
+    const metaLine = metaBits.join(' · ');
+    const detailLine = st.detail || '';
     const card = cards.querySelector('.chcard[data-id="' + c.id + '"]');
     if (card) {
       card.querySelector('b').textContent = c.name || '';
       const bd = card.querySelector('.bd');
-      bd.className = 'bd ' + (c.statusClass || '');
-      bd.textContent = c.status || '';
-      card.querySelector('.hint').textContent = channelHint(c);
+      bd.className = 'bd ' + st.cls;
+      bd.textContent = st.label;
+      const heard = (c.last_heard_age_ms != null && c.last_heard_age_ms >= 0)
+        ? (Math.round(c.last_heard_age_ms / 1000) + 's ago')
+        : '—';
+      card.querySelector('.hint').textContent =
+        metaLine +
+        ' · ' + rfLabel(c, true) + ' · ' + heard +
+        ' · calls ' + (c.calls || 0) +
+        ' · ' + qualityLabel(c.quality);
+      const det = card.querySelector('.state-detail');
+      if (det) {
+        det.textContent = detailLine;
+        det.classList.toggle('hide', !detailLine);
+      }
       const fault = card.querySelector('.ch-fault');
       fault.textContent = c.fault || '';
       fault.classList.toggle('hide', !c.fault);
@@ -391,18 +448,31 @@ function renderChannels(chans) {
     const row = table.querySelector('tr[data-id="' + c.id + '"]');
     if (!row) return;
     row.querySelector('.nm').textContent = c.name || '';
-    row.querySelector('.mhz').textContent = channelMhzLabel(c).replace(' MHz', '') || '—';
-    const toneEl = row.querySelector('.tone');
-    if (toneEl) toneEl.textContent = channelToneLabel(c);
+    const meta = row.querySelector('.meta');
+    if (meta) meta.textContent = metaLine;
+    const det = row.querySelector('.state-detail');
+    if (det) {
+      det.textContent = detailLine;
+      det.classList.toggle('hide', !detailLine);
+    }
     const bd = row.querySelector('.bd');
-    bd.className = 'bd ' + (c.statusClass || '');
-    bd.textContent = c.status || '';
-    const stageEl = row.querySelector('.stage');
-    if (stageEl) stageEl.textContent = c.stage || '—';
-    row.querySelector('.calls').textContent = String(c.calls || 0);
-    row.querySelector('.unit').textContent = c.last_unit_id || '—';
-    row.querySelector('.qual').textContent = c.quality || '—';
-    row.querySelector('.rx').textContent = c.receiver_id || '—';
+    bd.className = 'bd ' + st.cls;
+    bd.textContent = st.label;
+    const sig = row.querySelector('.sig');
+    if (sig) sig.textContent = rfLabel(c, false);
+    const callsEl = row.querySelector('.calls');
+    if (callsEl) callsEl.textContent = String(c.calls || 0);
+    const heardEl = row.querySelector('.heard');
+    if (heardEl) {
+      heardEl.textContent = (c.last_heard_age_ms != null && c.last_heard_age_ms >= 0)
+        ? (Math.round(c.last_heard_age_ms / 1000) + 's')
+        : '—';
+    }
+    const mesh = row.querySelector('.mesh');
+    if (mesh) {
+      mesh.innerHTML = `<span class="dot ${meshOnline ? 'ok' : ''}" title="MeshRelay"></span>`;
+    }
+    row.querySelector('.qual').textContent = qualityLabel(c.quality);
     const fault = row.querySelector('.ch-fault');
     fault.textContent = c.fault || '';
     fault.classList.toggle('hide', !c.fault);
@@ -518,6 +588,7 @@ function renderDashboard(st) {
       `<em>${r.center_mhz ? r.center_mhz.toFixed(3) + ' MHz' : '—'} · ${r.channel_count || 0} ch · ${esc(r.profile)}` +
       (r.rate_msps ? ` · ${Number(r.rate_msps).toFixed(2)} Msps` : '') +
       (r.live_msps ? ` · live ${Number(r.live_msps).toFixed(2)}` : '') +
+      (r.loss_pct != null && r.loss_pct > 0 ? ` · loss ${Number(r.loss_pct).toFixed(1)}%` : '') +
       (r.queue_depth != null ? ` · q ${r.queue_depth}` : '') +
       (r.iq_source ? ` · IQ ${esc(r.iq_source)}` : '') +
       (r.sample_drops ? ` · drops ${r.sample_drops}` : '') +
@@ -545,9 +616,24 @@ function renderDashboard(st) {
 function renderLive(st) {
   renderHeader(st);
   renderAttention('attentionLive', st);
-  renderDashboard(st);
-  renderAudio(st);
+  renderDiagnostics(st);
+  // Merge session online onto channels for Mesh dots / Sending state.
+  const sess = st.sessions || [];
+  const onlineByCh = {};
+  sess.forEach((s) => {
+    if (s.channel_id && s.online) onlineByCh[s.channel_id] = true;
+  });
+  const audioCh = ((st.audio || {}).channels || []);
+  const audioById = {};
+  audioCh.forEach((c) => { audioById[c.id] = c; });
   const chans = (st.channels || []).slice().sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+  chans.forEach((c) => {
+    c.session_online = onlineByCh[c.id] || (audioById[c.id] && audioById[c.id].session_online);
+    if (audioById[c.id]) {
+      c.frames_sent = audioById[c.id].frames_sent;
+      c.last_sent_age_ms = audioById[c.id].last_sent_age_ms;
+    }
+  });
   renderChannels(chans);
 }
 
@@ -657,9 +743,9 @@ function collectConfig() {
     return {
       ...prev,
       id, name,
-      frequency_mhz: Number(read('frequency_mhz') || 0),
+      frequency_mhz: read('frequency_mhz').trim() === '' ? NaN : Number(read('frequency_mhz')),
       tone_type: read('tone_type') || 'none',
-      tone_hz: Number(read('tone_hz') || 0),
+      tone_hz: read('tone_hz').trim() === '' ? 0 : Number(read('tone_hz')),
       dcs_code: read('dcs_code'),
       talkgroup: read('talkgroup'),
       system_id: read('system_id'),
@@ -711,6 +797,18 @@ function collectConfig() {
     const g = (n) => card.querySelector(`[data-rf="${n}"]`);
     return { talkgroup: g('talkgroup').value, channel_id: g('channel_id').value, label: g('label').value };
   });
+  // Reject empty / invalid MHz so blank fields are not stored as 0.
+  for (const ch of channels) {
+    const mhz = Number(ch.frequency_mhz);
+    if (!Number.isFinite(mhz) || mhz <= 0) {
+      throw new Error('Channel "' + (ch.name || ch.id || '?') + '" needs a frequency in MHz');
+    }
+    ch.frequency_mhz = mhz;
+    if (ch.tone_hz != null && ch.tone_hz !== '') {
+      const th = Number(ch.tone_hz);
+      ch.tone_hz = Number.isFinite(th) ? th : 0;
+    }
+  }
   return {
     ...cfg,
     ui_title: $('ui_title').value,
@@ -733,8 +831,51 @@ function collectConfig() {
 
 async function refresh() {
   const st = await api('/api/status');
-  renderLive(st);
-  if (!$('viewAbout').classList.contains('hide')) fillAbout();
+  renderHeader(st);
+  const live = !$('viewLive').classList.contains('hide');
+  const dash = !$('viewDashboard').classList.contains('hide');
+  const setup = !$('viewSetup').classList.contains('hide');
+  const about = !$('viewAbout').classList.contains('hide');
+  if (live) renderLive(st);
+  if (dash) renderDashboard(st);
+  if (setup) renderReceiversInventory(st);
+  if (about) fillAbout();
+}
+
+function renderReceiversInventory(st) {
+  const el = $('rxInventory');
+  if (!el) return;
+  const configured = (cfg && cfg.receivers) || [];
+  const usb = st.usb || [];
+  const attached = new Set(usb.map((u) => String(u.serial || '').trim()).filter(Boolean));
+  const live = st.receivers || [];
+  if (!configured.length && !live.length && !usb.length) {
+    el.innerHTML = '<span class="hint">No receivers configured. Plug in SDRs or add channels.</span>';
+    return;
+  }
+  const rows = [];
+  configured.forEach((r) => {
+    const ser = String(r.serial || '').trim();
+    const present = ser && attached.has(ser);
+    rows.push(`<div class="rxchip"><b>${esc(r.label || ser || 'receiver')} · <span class="bd ${present ? 'ok' : 'bad'}">${present ? 'attached' : 'missing'}</span></b>` +
+      `<em>serial ${esc(ser || '—')} · ${esc(r.profile || '')}` +
+      (r.center_mhz ? ` · ${Number(r.center_mhz).toFixed(3)} MHz` : '') + `</em></div>`);
+  });
+  usb.forEach((u) => {
+    const ser = String(u.serial || '').trim();
+    if (!ser) return;
+    const known = configured.some((r) => String(r.serial || '').trim() === ser);
+    if (known) return;
+    rows.push(`<div class="rxchip"><b>${esc(u.name || 'USB')} · <span class="bd ok">extra</span></b>` +
+      `<em>serial ${esc(ser)} · not in config</em></div>`);
+  });
+  live.forEach((r) => {
+    if (configured.some((c) => String(c.serial || '') === String(r.serial || ''))) return;
+    rows.push(`<div class="rxchip"><b>${esc(r.label || r.id)} · <span class="bd">${esc(r.status)}</span></b>` +
+      `<em>${esc(r.serial || '')} · live ${Number(r.live_msps || 0).toFixed(2)} / ${Number(r.rate_msps || 0).toFixed(2)} Msps` +
+      (r.loss_pct ? ` · loss ${Number(r.loss_pct).toFixed(1)}%` : '') + `</em></div>`);
+  });
+  el.innerHTML = rows.join('') || '<span class="hint">No receiver rows.</span>';
 }
 
 async function loadConfig() {

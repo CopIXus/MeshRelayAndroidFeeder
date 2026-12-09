@@ -66,6 +66,8 @@ data class ChannelStatus(
     @SerialName("digital_sync") val digitalSync: Boolean = false,
     val unrouted: Boolean = false,
     val encrypted: Boolean = false,
+    /** RF level in dB above the noise floor; -99 when unknown. */
+    @SerialName("rf_db") val rfDb: Double = -99.0,
 )
 
 @Serializable
@@ -100,11 +102,19 @@ data class DigitalRepeaterStatus(
     val detail: String = "",
     @SerialName("last_talkgroup") val lastTalkgroup: String = "",
     @SerialName("sync_count") val syncCount: Long = 0,
+    @SerialName("voice_sync_count") val voiceSyncCount: Long = 0,
+    @SerialName("data_sync_count") val dataSyncCount: Long = 0,
     @SerialName("lc_hits") val lcHits: Long = 0,
     @SerialName("voice_errs") val voiceErrs: Long = 0,
     @SerialName("slice_rejects") val sliceRejects: Long = 0,
+    @SerialName("frames_synth") val framesSynth: Long = 0,
+    @SerialName("mean_slice_err") val meanSliceErr: Double = 0.0,
+    @SerialName("sync_spacing_err") val syncSpacingErr: Double = 0.0,
+    @SerialName("freq_offset_hz") val freqOffsetHz: Double = 0.0,
+    @SerialName("unknown_tg_voice_ms") val unknownTgVoiceMs: Long = 0,
     @SerialName("decode_us") val decodeUs: Long = 0,
     @SerialName("channel_energy") val channelEnergy: Double = 0.0,
+    @SerialName("rf_db") val rfDb: Double = -99.0,
 )
 
 @Serializable
@@ -123,6 +133,7 @@ data class ReceiverStatus(
     @SerialName("live_msps") val liveMsps: Double = 0.0,
     @SerialName("rate_msps") val rateMsps: Double = 0.0,
     @SerialName("queue_depth") val queueDepth: Int = 0,
+    @SerialName("loss_pct") val lossPct: Double = 0.0,
     val serial: String = "",
 )
 
@@ -203,6 +214,7 @@ data class AudioChannelStage(
     @SerialName("frames_sent") val framesSent: Long = 0,
     @SerialName("frames_dropped") val framesDropped: Long = 0,
     @SerialName("last_sent_age_ms") val lastSentAgeMs: Long = -1,
+    @SerialName("rf_db") val rfDb: Double = -99.0,
 )
 
 @Serializable

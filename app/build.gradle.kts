@@ -23,8 +23,8 @@ android {
         applicationId = "com.copix.meshrelayandroidfeeder"
         minSdk = 28
         targetSdk = 35
-        versionCode = 42
-        versionName = "1.41"
+        versionCode = 48
+        versionName = "1.46"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         externalNativeBuild {
             cmake {

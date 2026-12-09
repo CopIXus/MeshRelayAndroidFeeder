@@ -19,6 +19,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import us.copix.meshrelay.feeder.BuildConfig
+import us.copix.meshrelay.feeder.audio.ChannelCapture
 import us.copix.meshrelay.feeder.audio.MdcDecoder
 import us.copix.meshrelay.feeder.audio.MultiChannelNfm
 import us.copix.meshrelay.feeder.audio.OpusEncoder
@@ -77,6 +78,11 @@ class FeederEngine(private val context: Context) {
     private val sessions = ConcurrentHashMap<String, Mrs1Client>()
     /** Persistent FFT channelizer (or host fallback) keyed by receiver id. */
     private val nfmByReceiver = ConcurrentHashMap<String, Pair<String, MultiChannelNfm>>()
+    private val capture = ChannelCapture()
+    private val dmrCaptureByChannel = ConcurrentHashMap<String, String>()
+    private val dmrCaptureAlias = ConcurrentHashMap<String, List<String>>()
+    /** Offset-Hz key → last time this DMR site had sync or voice (for cold-site scan skip). */
+    private val dmrSiteLastActiveMs = ConcurrentHashMap<Long, Long>()
 
     @Volatile private var digitalStatus = DigitalStatus()
     private val repeaterStatus = ConcurrentHashMap<Long, DigitalRepeaterStatus>()
@@ -119,6 +125,7 @@ class FeederEngine(private val context: Context) {
         var digitalSync: Boolean = false,
         var unrouted: Boolean = false,
         var encrypted: Boolean = false,
+        var rfDb: Double = -99.0,
     ) {
         /** Chronological 10-minute bins (oldest first). Pads with zeros until history fills. */
         fun orderedTraffic(): List<Int> = traffic.toList()
@@ -231,6 +238,55 @@ class FeederEngine(private val context: Context) {
 
     fun audioSnapshot(): AudioDebug = snapshot().audio
 
+    /** WAV bytes for a rolling capture of [channelId] (analog PCM or DMR site IQ). */
+    fun captureWav(channelId: String, secs: Int = 60): ByteArray? {
+        capture.toWav(channelId, secs)?.let { return it }
+        val alias = dmrCaptureByChannel[channelId] ?: return null
+        return capture.toWav(alias, secs)
+    }
+
+    private fun captureAnalog(channelId: String, pcm: FloatArray) {
+        if (pcm.isEmpty()) return
+        capture.ensure(channelId, 16000, 1)
+        capture.pushMono(channelId, pcm)
+    }
+
+    /** Mix/decimate wideband IQ to ~48 kHz complex baseband for capture/replay. */
+    private fun captureDmrIq(id: String, iq: FloatArray, sampleRate: Double, offsetHz: Double) {
+        if (iq.size < 4 || sampleRate < 1.0) return
+        val decim = (sampleRate / 48000.0).toInt().coerceAtLeast(1)
+        val step = -2.0 * Math.PI * offsetHz / sampleRate
+        var ph = 0.0
+        val out = FloatArray((iq.size / 2 / decim) * 2)
+        var o = 0
+        var n = 0
+        var i = 0
+        while (i + 1 < iq.size && o + 1 < out.size) {
+            val si = iq[i].toDouble()
+            val sq = iq[i + 1].toDouble()
+            i += 2
+            val c = kotlin.math.cos(ph)
+            val s = kotlin.math.sin(ph)
+            ph += step
+            val bi = (si * c - sq * s).toFloat()
+            val bq = (si * s + sq * c).toFloat()
+            if (++n < decim) continue
+            n = 0
+            out[o++] = bi
+            out[o++] = bq
+        }
+        if (o >= 2) capture.pushIq(id, out.copyOf(o))
+    }
+
+    private fun defaultDigitalChannel(cfg: FeederConfig, channelIds: Set<String>): String? {
+        for (ch in cfg.channels.filter { it.id in channelIds && it.digital }) {
+            val sys = cfg.systems.find { it.id == ch.systemId } ?: continue
+            val def = sys.defaultChannelId
+            if (def.isNotBlank() && def in channelIds) return def
+        }
+        return null
+    }
+
     private fun buildChannelStatus(
         ch: us.copix.meshrelay.feeder.config.Channel,
         cfg: FeederConfig,
@@ -288,6 +344,7 @@ class FeederEngine(private val context: Context) {
             digitalSync = rt?.digitalSync == true,
             unrouted = rt?.unrouted == true,
             encrypted = rt?.encrypted == true,
+            rfDb = rt?.rfDb ?: -99.0,
         )
     }
 
@@ -317,6 +374,7 @@ class FeederEngine(private val context: Context) {
             liveMsps = Math.round((t?.liveMsps() ?: 0.0) * 100) / 100.0,
             rateMsps = Math.round((t?.rateMsps() ?: 0.0) * 100) / 100.0,
             queueDepth = t?.queueDepth() ?: 0,
+            lossPct = Math.round((t?.lossPercent() ?: 0.0) * 10) / 10.0,
             serial = r.serial,
         )
     }
@@ -365,6 +423,7 @@ class FeederEngine(private val context: Context) {
                 framesSent = sent,
                 framesDropped = dropped,
                 lastSentAgeMs = if (lastSent > 0) now - lastSent else -1,
+                rfDb = c.rfDb,
             )
         }
         val events = synchronized(audioEventsLock) { audioEvents.toList().asReversed() }
@@ -653,6 +712,7 @@ class FeederEngine(private val context: Context) {
             Log.e(TAG, "session rebuild failed", e)
         }
         dmrByOffset.clear()
+        dmrSiteLastActiveMs.clear()
         repeaterStatus.clear()
         digitalStatus = DigitalStatus(
             enabled = cfg.digital.enabled,
@@ -899,38 +959,63 @@ class FeederEngine(private val context: Context) {
                     it.enabled && it.digital && assignment.channels.find { c -> c.channelId == it.id }?.receiverId == r.receiverId
                 }
             } else emptyList()
-            // The tuner buffers a gap-free stream; drain everything queued so the
-            // channelizer always sees contiguous IQ.
+            // Unique DMR sites for this stick (Paty + Milligan, etc.), built once per tick.
+            val digitalByHz = linkedMapOf<Long, MutableSet<String>>()
+            for (ch in digitalChans) {
+                for (mhz in ch.receiveMhzList(cfg)) {
+                    val hz = Math.round(mhz * 1_000_000.0)
+                    if (hz <= 0L) continue
+                    digitalByHz.getOrPut(hz) { linkedSetOf() }.add(ch.id)
+                }
+            }
+            // Drain queued IQ. When the Airspy backs up, prefer DMR over analog so
+            // Police/Fire voice is not chewed by NFM + cold-site decode + capture.
             val started = System.nanoTime()
-            while (System.nanoTime() - started < TICK_BUDGET_US * 1_000L) {
-                val iq = tuner.readIq(8192)
+            var chunk = 0
+            val budgetUs = if (tuner.queueDepth() > 32) TICK_CATCHUP_US else TICK_BUDGET_US
+            while (System.nanoTime() - started < budgetUs * 1_000L) {
+                val behind = tuner.queueDepth() > 40
+                val iq = tuner.readIq(if (behind) 16384 else 8192)
                 if (iq.size < 4) break
+                chunk++
                 try {
-                    if (multi != null) {
-                        val pcmMap = multi.process(iq)
+                    val runAnalog = multi != null && !behind
+                    if (runAnalog) {
+                        val pcmMap = multi!!.process(iq)
+                        for ((chId, db) in multi.rfLevels()) {
+                            channelRuntime[chId]?.rfDb = db
+                        }
                         for ((chId, pcm) in pcmMap) {
                             handleAnalog(chId, pcm, now, tuner)
+                            if (chunk % 4 == 0) captureAnalog(chId, pcm)
+                        }
+                    } else if (multi != null && chunk % 8 == 0) {
+                        // Keep RF meters alive while catching up; skip gate/Opus.
+                        multi.process(iq)
+                        for ((chId, db) in multi.rfLevels()) {
+                            channelRuntime[chId]?.rfDb = db
                         }
                     }
-                    if (digitalChans.isNotEmpty()) {
-                        // Scan every system site (Paty + Milligan), not just the first listed freq.
-                        val byHz = linkedMapOf<Long, MutableSet<String>>()
-                        for (ch in digitalChans) {
-                            for (mhz in ch.receiveMhzList(cfg)) {
-                                val hz = Math.round(mhz * 1_000_000.0)
-                                if (hz <= 0L) continue
-                                byHz.getOrPut(hz) { linkedSetOf() }.add(ch.id)
-                            }
-                        }
-                        for ((hz, ids) in byHz) {
+                    if (digitalByHz.isNotEmpty()) {
+                        for ((hz, ids) in digitalByHz) {
+                            val offsetHz = hz - r.centerMhz * 1e6
+                            val siteKey = Math.round(offsetHz)
+                            val lastActive = dmrSiteLastActiveMs[siteKey] ?: 0L
+                            val hot = now - lastActive < DMR_HOT_SITE_MS
+                            val everSynced = (repeaterStatus[siteKey]?.syncCount ?: 0L) > 0L
+                            // Paty stays on every chunk — that full scan is what restored voice.
+                            // A site that has never synced (Milligan) is sampled 1/16 so it
+                            // cannot spend a second full decode on the voice budget.
+                            if (!everSynced && !hot && (chunk % 16) != 1) continue
                             handleDigital(
                                 iq,
                                 tuner.sampleRateHz(),
-                                hz - r.centerMhz * 1e6,
+                                offsetHz,
                                 hz / 1e6,
                                 cfg,
                                 now,
                                 ids,
+                                captureIq = !behind && (chunk % 8 == 0),
                             )
                         }
                     }
@@ -989,9 +1074,9 @@ class FeederEngine(private val context: Context) {
             sendToChannel(channelId, opus)
             rt.quality = when {
                 tuner.fault().isNotBlank() -> "No RF"
-                !tuner.iqSource().startsWith("airspy") -> tuner.iqSource()
-                tuner.sampleDrops > 500 && rt.gapMaxMs > 250 -> "USB drops"
+                tuner.lossPercent() > 5.0 || (tuner.sampleDrops > 500 && rt.gapMaxMs > 250) -> "Choppy"
                 rt.gapMaxMs > 400 -> "Choppy"
+                (rt.gate?.noiseLevel() ?: 0.0) > 0.55 -> "Noisy"
                 else -> "Clear"
             }
         }
@@ -1009,6 +1094,7 @@ class FeederEngine(private val context: Context) {
         cfg: FeederConfig,
         now: Long,
         channelIds: Set<String>,
+        captureIq: Boolean = true,
     ) {
         val routes = resolveDigitalRoutes(cfg, channelIds)
         val key = Math.round(offsetHz).toLong()
@@ -1019,9 +1105,30 @@ class FeederEngine(private val context: Context) {
         val counters = result.counters
         val prev = repeaterStatus[key]
         val hadSync = prev?.sync == true
+        if (result.sync || result.calls.isNotEmpty() || counters.syncCount > (prev?.syncCount ?: 0L)) {
+            dmrSiteLastActiveMs[key] = now
+        }
         if (result.sync && !hadSync) {
             pushAudioEvent("", "sync", "%.4f MHz sync".format(receiveMhz))
         }
+        // Capture is a full-rate mixer. Data syncs stay up for 300 ms, so capturing
+        // on every sync ran that mixer on most chunks and jittered the voice path.
+        // Keep the 1/8 throttle, and still grab a chunk when voice PCM is released.
+        val captureId = "dmr-%.4f".format(receiveMhz)
+        if (captureIq || result.calls.isNotEmpty()) {
+            capture.ensure(captureId, 48000, 2, 90)
+            captureDmrIq(captureId, iq, sampleRate, offsetHz)
+        }
+        dmrCaptureAlias[captureId] = channelIds.toList()
+        for (chId in channelIds) dmrCaptureByChannel[chId] = captureId
+
+        if (result.unknownTgVoiceMs > 0 ||
+            result.detail.contains("talkgroup unknown", ignoreCase = true)
+        ) {
+            pushAudioEvent("", "dmr-drop", "%.4f MHz voice, talkgroup unknown".format(receiveMhz))
+            Log.i(TAG, "DMR voice dropped — talkgroup unknown @ %.4f MHz".format(receiveMhz))
+        }
+
         repeaterStatus[key] = DigitalRepeaterStatus(
             key = key.toString(),
             receiveMhz = receiveMhz,
@@ -1031,12 +1138,23 @@ class FeederEngine(private val context: Context) {
             lastTalkgroup = result.calls.firstOrNull()?.talkgroup
                 ?: prev?.lastTalkgroup.orEmpty(),
             syncCount = counters.syncCount,
+            voiceSyncCount = counters.voiceSyncCount,
+            dataSyncCount = counters.dataSyncCount,
             lcHits = counters.lcHits,
             voiceErrs = counters.voiceErrs,
             sliceRejects = counters.sliceRejects,
+            framesSynth = counters.framesSynth,
+            meanSliceErr = Math.round(counters.meanSliceErr * 1000) / 1000.0,
+            syncSpacingErr = Math.round(counters.syncSpacingErr * 100) / 100.0,
+            freqOffsetHz = Math.round(counters.freqOffsetHz * 10) / 10.0,
+            unknownTgVoiceMs = counters.unknownTgVoiceMs,
             decodeUs = decodeUs,
             channelEnergy = result.channelEnergy,
+            rfDb = counters.rfDb,
         )
+        for (chId in channelIds) {
+            channelRuntime[chId]?.rfDb = counters.rfDb
+        }
         // Always refresh aggregate DMR status. The old gate left "assembling voice"
         // stuck after the burst ended because idle results were ignored while receiving=true.
         val anySync = repeaterStatus.values.any { it.sync }
@@ -1059,7 +1177,11 @@ class FeederEngine(private val context: Context) {
         val activeDigitalIds = mutableSetOf<String>()
         for (call in result.calls) {
             val tg = call.talkgroup.toIntOrNull() ?: -1
-            val routeChannel = routes.firstOrNull { routeMatches(it.first, tg) }?.second
+            var routeChannel = routes.firstOrNull { routeMatches(it.first, tg) }?.second
+            if (routeChannel == null && tg > 0) {
+                // Optional per-system default channel (off by default).
+                routeChannel = defaultDigitalChannel(cfg, channelIds)
+            }
             if (routeChannel == null) {
                 if (tg > 0) {
                     var announced = false
@@ -1071,6 +1193,7 @@ class FeederEngine(private val context: Context) {
                         rt.encrypted = call.encrypted
                         if (!announced && rt.stage != "unrouted") {
                             pushAudioEvent(chId, "unrouted", "TG ${call.talkgroup} has no route")
+                            Log.i(TAG, "voice, talkgroup unknown/unrouted TG$tg")
                             announced = true
                         }
                     }
@@ -1104,7 +1227,14 @@ class FeederEngine(private val context: Context) {
             }
             rt.lastUnitId = call.radioId
             rt.airtimeMs += (call.pcm.size * 1000L / cfg.opusHz)
-            rt.quality = if (call.voiceErrs > call.pcm.size / 320 * 3) "Noisy" else "Clear"
+            val choppyUsb = tuners[rt.receiverId]?.let { t ->
+                t.queueDepth() > 40 || t.sampleDrops > 200
+            } == true
+            rt.quality = when {
+                call.voiceErrs > call.pcm.size / 320 * 3 -> "Noisy"
+                choppyUsb -> "Choppy"
+                else -> "Clear"
+            }
             val wasSilent = rt.lastSentAt == 0L || now - rt.lastSentAt > 1500L
             val opus = rt.encoder.encode(call.pcm)
             sendToChannel(routeChannel, opus)
@@ -1172,6 +1302,10 @@ class FeederEngine(private val context: Context) {
         private const val TAG = "FeederEngine"
         private const val TRAFFIC_HISTORY_SEC = 600 // 10 minutes
         private const val TICK_BUDGET_US = 60_000L
+        /** Extra budget when a stick's IQ queue is backing up (Airspy + DMR). */
+        private const val TICK_CATCHUP_US = 100_000L
+        /** Keep scanning a DMR site every chunk for this long after sync/voice. */
+        private const val DMR_HOT_SITE_MS = 45_000L
         private const val AUDIO_EVENT_LIMIT = 30
         private const val USB_PERMISSION_FAULT =
             "USB permission is missing. Tap Allow on the prompt. If no prompt appears, unplug and replug the stick. On an Atlas device, set Knox USB host (OTG) to Allowed, include USB class VEN or leave the class list empty, and add USB default access for com.copix.meshrelayandroidfeeder vendor 1d50 product 60a1."

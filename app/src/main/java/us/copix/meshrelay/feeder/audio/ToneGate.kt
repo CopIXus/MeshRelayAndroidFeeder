@@ -34,12 +34,18 @@ class ToneGate(
 ) {
     private var open = false
     private var hangUntil = 0L
-    private val prerollSamples = (sampleRate * prerollMs / 1000).coerceAtLeast(0)
+    // CTCSS needs ~2×400 ms blocks before open; keep preroll at least that long.
+    private val effectivePrerollMs = when {
+        am -> prerollMs
+        toneType.equals("ctcss", ignoreCase = true) && toneHz > 0 -> max(prerollMs, 850)
+        toneType.equals("dcs", ignoreCase = true) -> max(prerollMs, 500)
+        else -> prerollMs
+    }
+    private val prerollSamples = (sampleRate * effectivePrerollMs / 1000).coerceAtLeast(0)
     private val buf = ArrayDeque<Float>()
     private val squelch = if (am) null else NoiseSquelch(sampleRate)
-    // AM audio-RMS gate is stricter than NFM carrier squelch: residual envelope
-    // noise after DC removal sits around 0.02–0.04; real voice is well above that.
-    private val amCarrier = if (am) CarrierSquelch(sampleRate, thresh = 0.055, hyst = 0.035) else null
+    // AM envelope is carrier-normalized in the channelizer; modulation depth ~0.1–0.5 opens.
+    private val amCarrier = if (am) CarrierSquelch(sampleRate, thresh = 0.04, hyst = 0.025) else null
     private val detector: Detector = when {
         am -> amCarrier!!
         toneType.equals("ctcss", ignoreCase = true) && toneHz > 0 -> CtcssDetector(toneHz, sampleRate)
@@ -191,56 +197,88 @@ class Biquad private constructor(
                 a2 = (1.0 - alpha) / a0,
             )
         }
+
+        fun lowPass(fc: Double, fs: Double, q: Double): Biquad {
+            val w0 = 2.0 * PI * fc / fs
+            val alpha = sin(w0) / (2.0 * q)
+            val c = cos(w0)
+            val a0 = 1.0 + alpha
+            return Biquad(
+                b0 = (1.0 - c) / 2.0 / a0,
+                b1 = (1.0 - c) / a0,
+                b2 = (1.0 - c) / 2.0 / a0,
+                a1 = -2.0 * c / a0,
+                a2 = (1.0 - alpha) / a0,
+            )
+        }
     }
 }
 
-/** Linux CTCSS Goertzel block detector (internal/audio/ctcss.go). */
+/**
+ * Linux CTCSS Goertzel detector (internal/audio/ctcss.go): tone power vs sub-audible
+ * band energy (not full-band RMS), evaluated on a sliding ~400 ms window.
+ * Thresholds match Linux: open 0.17 / close 0.11.
+ */
 class CtcssDetector(toneHz: Double, sampleRate: Int) : Detector {
     private val coeff = 2.0 * cos(2.0 * PI * toneHz / sampleRate)
-    // Slightly below Linux defaults so a quieted carrier with a weak PL (e.g. Detention
-    // 146.2) still opens once NoiseSquelch already shows carrier present.
-    private val thresh = 0.13
-    private val hyst = 0.09
+    private val thresh = 0.17
+    private val hyst = 0.11
     private val needHits = 2
     private val needMiss = 2
     private val block = max(320, sampleRate * 2 / 5) // ~400 ms
+    private val hop = max(80, block / 4) // sliding: re-evaluate every ~100 ms
+    private val sampleRateHz = sampleRate
     private var open = false
     private var hits = 0
     private var misses = 0
-    private var n = 0
-    private var s1 = 0.0
-    private var s2 = 0.0
-    private var total = 0.0
+    private val window = FloatArray(block)
+    private var winPos = 0
+    private var winFilled = 0
+    private var sinceHop = 0
 
     override fun process(samples: FloatArray): Boolean {
         for (x0 in samples) {
-            val x = x0.toDouble()
-            val s0 = x + coeff * s1 - s2
-            s2 = s1
-            s1 = s0
-            total += x * x
-            n++
-            if (n >= block) {
-                val mag2 = s1 * s1 + s2 * s2 - coeff * s1 * s2
-                val rms = sqrt(total / n)
-                val rel = if (rms > 1e-4) sqrt(max(mag2, 0.0)) / (n * rms) else 0.0
-                val limit = if (open) hyst else thresh
-                if (rel >= limit) {
-                    hits++
-                    misses = 0
-                    if (hits >= needHits) open = true
-                } else {
-                    misses++
-                    hits = 0
-                    if (misses >= needMiss) open = false
-                }
-                n = 0
-                s1 = 0.0
-                s2 = 0.0
-                total = 0.0
+            window[winPos] = x0
+            winPos = (winPos + 1) % block
+            if (winFilled < block) winFilled++
+            sinceHop++
+            if (winFilled >= block && sinceHop >= hop) {
+                sinceHop = 0
+                evaluate()
             }
         }
         return open
+    }
+
+    private fun evaluate() {
+        val lp = Biquad.lowPass(300.0, sampleRateHz.toDouble(), 0.707)
+        var s1 = 0.0
+        var s2 = 0.0
+        var band = 0.0
+        var i = 0
+        while (i < block) {
+            val idx = (winPos + i) % block
+            val raw = window[idx].toDouble()
+            val x = lp.step(raw) // sub-audible band (<~300 Hz)
+            val s0 = x + coeff * s1 - s2
+            s2 = s1
+            s1 = s0
+            band += x * x
+            i++
+        }
+        val mag2 = s1 * s1 + s2 * s2 - coeff * s1 * s2
+        val rms = sqrt(band / block)
+        val rel = if (rms > 1e-4) sqrt(max(mag2, 0.0)) / (block * rms) else 0.0
+        val limit = if (open) hyst else thresh
+        if (rel >= limit) {
+            hits++
+            misses = 0
+            if (hits >= needHits) open = true
+        } else {
+            misses++
+            hits = 0
+            if (misses >= needMiss) open = false
+        }
     }
 }
 

@@ -7,6 +7,8 @@
  *       // NaN offset = off; mode 0 = NFM, 1 = AM
  *   external fun nativeProcess(handle: Long, iq: FloatArray): Array<FloatArray>
  *       One FloatArray per slot (size maxChannels); unused/idle slots are empty arrays.
+ *   external fun nativeRfLevels(handle: Long): FloatArray
+ *       dB above noise floor per slot; NaN for inactive.
  */
 
 #include "channelizer.h"
@@ -89,6 +91,11 @@ struct ChannelSlot {
     double amFloor = 0.0;
     bool amCarrier = false;
 
+    // Per-channel RF level: smoothed baseband power vs noise floor (dB).
+    double rfPow = 0.0;
+    double rfFloor = 0.0;
+    float rfDb = -99.0f;
+
     std::vector<float> firHist;
     int firPos = 0;
 
@@ -139,6 +146,9 @@ void resetSlotState(Channelizer* c, ChannelSlot& s) {
     s.amPow = 0.0;
     s.amFloor = 0.0;
     s.amCarrier = false;
+    s.rfPow = 0.0;
+    s.rfFloor = 0.0;
+    s.rfDb = -99.0f;
     s.firHist.assign(c->audioFir.size() * 2, 0.0f);
     s.firPos = 0;
     s.tNext = 0.0;
@@ -173,19 +183,24 @@ void emitBaseband(Channelizer* c, ChannelSlot& s, float zr, float zi) {
         }
     }
 
+    // RF power (I^2+Q^2) vs adaptive floor — same metric for NFM and AM.
+    const double p = static_cast<double>(r) * r + static_cast<double>(i) * i;
+    s.rfPow = s.rfPow * 0.995 + p * 0.005;
+    const bool strong = s.rfFloor > 0.0 && s.rfPow > s.rfFloor * 4.0;
+    if (!strong) {
+        if (s.rfFloor <= 0.0) s.rfFloor = s.rfPow;
+        else s.rfFloor = s.rfFloor * 0.998 + s.rfPow * 0.002;
+    }
+    const double floor = std::max(s.rfFloor, 1e-18);
+    s.rfDb = static_cast<float>(10.0 * std::log10(std::max(s.rfPow, 1e-18) / floor));
+
     float audio;
     if (s.mode == 1) {
-        // AM envelope: magnitude minus slow DC (carrier), scaled into roughly +/-1.
-        // Mute when no RF carrier — empty-channel envelope noise is loud enough to
-        // trip audio-RMS squelch and would otherwise stream static (e.g. idle Tower).
+        // AM envelope normalized by carrier; mute when CNR is at the noise floor.
         float mag = std::sqrt(r * r + i * i);
         s.amDc = s.amDc * 0.995 + mag * 0.005;
-        const double p = static_cast<double>(mag) * static_cast<double>(mag);
-        s.amPow = s.amPow * 0.995 + p * 0.005;
-        if (!s.amCarrier) {
-            if (s.amFloor <= 0.0) s.amFloor = s.amPow;
-            else s.amFloor = s.amFloor * 0.998 + s.amPow * 0.002;
-        }
+        s.amPow = s.rfPow;
+        s.amFloor = s.rfFloor;
         const double openAbove = s.amFloor * 6.0 + 1e-8;
         const double closeBelow = s.amFloor * 3.0 + 5e-9;
         if (s.amCarrier) {
@@ -193,7 +208,8 @@ void emitBaseband(Channelizer* c, ChannelSlot& s, float zr, float zi) {
         } else if (s.amPow > openAbove) {
             s.amCarrier = true;
         }
-        audio = s.amCarrier ? static_cast<float>((mag - s.amDc) * 4.0) : 0.0f;
+        const float carrier = static_cast<float>(std::max(s.amDc, 1e-6));
+        audio = s.amCarrier ? (mag - static_cast<float>(s.amDc)) / carrier : 0.0f;
     } else {
         float dot = r * s.prevR + i * s.prevI;
         float cross = i * s.prevR - r * s.prevI;
@@ -390,6 +406,15 @@ int channelizer_process(Channelizer* c, const float* iqInterleaved, int iqFloatC
     return c->maxChannels;
 }
 
+int channelizer_rf_levels(Channelizer* c, float* rfDbOverFloor) {
+    if (!c || !rfDbOverFloor) return 0;
+    for (int i = 0; i < c->maxChannels; ++i) {
+        ChannelSlot& s = c->slots[static_cast<size_t>(i)];
+        rfDbOverFloor[i] = s.active ? s.rfDb : NAN;
+    }
+    return c->maxChannels;
+}
+
 extern "C" JNIEXPORT jlong JNICALL
 Java_us_copix_meshrelay_feeder_audio_FftChannelizer_nativeCreate(
         JNIEnv*, jobject, jdouble sampleRate, jint audioRate, jint maxChannels) {
@@ -431,4 +456,16 @@ Java_us_copix_meshrelay_feeder_audio_FftChannelizer_nativeProcess(
         env->DeleteLocalRef(arr);
     }
     return result;
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_us_copix_meshrelay_feeder_audio_FftChannelizer_nativeRfLevels(
+        JNIEnv* env, jobject, jlong handle) {
+    auto* c = reinterpret_cast<Channelizer*>(handle);
+    if (!c) return env->NewFloatArray(0);
+    std::vector<float> levels(static_cast<size_t>(c->maxChannels), NAN);
+    channelizer_rf_levels(c, levels.data());
+    jfloatArray arr = env->NewFloatArray(c->maxChannels);
+    env->SetFloatArrayRegion(arr, 0, c->maxChannels, levels.data());
+    return arr;
 }

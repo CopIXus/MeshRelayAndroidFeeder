@@ -32,11 +32,25 @@ class ToneGateTest {
         val rate = 16000
         val hz = 100.0
         val det = CtcssDetector(hz, rate)
-        val block = rate * 2 / 5
-        val tone = FloatArray(block * 2) { i ->
-            (0.1 * sin(2.0 * PI * hz * i / rate)).toFloat()
+        // Sliding window needs ~2 hits; give voice + tone + a little noise.
+        val rnd = java.util.Random(3)
+        val tone = FloatArray(rate * 2) { i ->
+            val pl = 0.12 * sin(2.0 * PI * hz * i / rate)
+            val voice = 0.2 * sin(2.0 * PI * 900.0 * i / rate)
+            val noise = rnd.nextGaussian() * 0.01
+            (pl + voice + noise).toFloat().coerceIn(-1f, 1f)
         }
         assertTrue(det.process(tone))
+    }
+
+    @Test
+    fun goertzelStaysShutOnVoiceWithoutTone() {
+        val rate = 16000
+        val det = CtcssDetector(146.2, rate)
+        val voice = FloatArray(rate * 2) { i ->
+            (0.3 * sin(2.0 * PI * 1000.0 * i / rate)).toFloat()
+        }
+        assertFalse(det.process(voice))
     }
 
     @Test
@@ -100,6 +114,26 @@ class ToneGateTest {
             assertFalse(r.open)
             t += 20
         }
+    }
+
+    @Test
+    fun amGateOpensWhenCarrierPresentAtStart() {
+        // ATIS case: continuous carrier/modulation from the first sample.
+        val rate = 16000
+        val g = ToneGate("none", 0.0, "", rate, 0, 200, am = true)
+        val voice = FloatArray(rate / 2) { i ->
+            (0.2 * sin(2.0 * PI * 800.0 * i / rate)).toFloat()
+        }
+        var t = 0L
+        var opened = false
+        var i = 0
+        while (i + 320 <= voice.size) {
+            val chunk = voice.copyOfRange(i, i + 320)
+            if (g.process(chunk, t).open) opened = true
+            t += 20
+            i += 320
+        }
+        assertTrue(opened)
     }
 
     @Test

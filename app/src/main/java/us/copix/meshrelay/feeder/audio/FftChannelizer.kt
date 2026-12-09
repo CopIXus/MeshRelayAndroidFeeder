@@ -33,6 +33,23 @@ class FftChannelizer(
         return out
     }
 
+    /** dB above noise floor per channel id; missing when slot inactive. */
+    fun rfLevels(): Map<String, Double> {
+        if (handle == 0L || channelIds.isEmpty()) return emptyMap()
+        val raw = try {
+            nativeRfLevels(handle) ?: return emptyMap()
+        } catch (_: UnsatisfiedLinkError) {
+            return emptyMap()
+        }
+        val out = LinkedHashMap<String, Double>(channelIds.size)
+        for (i in channelIds.indices) {
+            if (i >= raw.size) break
+            val v = raw[i]
+            if (!v.isNaN()) out[channelIds[i]] = (Math.round(v * 10.0) / 10.0)
+        }
+        return out
+    }
+
     fun close() {
         if (handle != 0L) {
             nativeDestroy(handle)
@@ -48,6 +65,7 @@ class FftChannelizer(
     private external fun nativeDestroy(handle: Long)
     private external fun nativeSetChannel(handle: Long, index: Int, offsetHz: Double, mode: Int)
     private external fun nativeProcess(handle: Long, iq: FloatArray): Array<FloatArray>?
+    private external fun nativeRfLevels(handle: Long): FloatArray?
 
     companion object {
         init {
@@ -86,6 +104,8 @@ class MultiChannelNfm(
         native?.let { return it.process(iq) }
         return demods.mapValues { (_, d) -> d?.processIq(iq) ?: FloatArray(0) }
     }
+
+    fun rfLevels(): Map<String, Double> = native?.rfLevels().orEmpty()
 
     fun close() {
         native?.close()

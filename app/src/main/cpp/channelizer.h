@@ -28,3 +28,9 @@ void channelizer_set_channel(Channelizer* c, int index, double offsetHz, int mod
  */
 int channelizer_process(Channelizer* c, const float* iqInterleaved, int iqFloatCount,
                         float** outPcmByChannel, int* outSamplesByChannel);
+
+/**
+ * Fills rfDbOverFloor[0..maxChannels) with each active slot's RF level in dB above the
+ * noise floor (negative when below). Inactive slots get NaN. Returns maxChannels.
+ */
+int channelizer_rf_levels(Channelizer* c, float* rfDbOverFloor);

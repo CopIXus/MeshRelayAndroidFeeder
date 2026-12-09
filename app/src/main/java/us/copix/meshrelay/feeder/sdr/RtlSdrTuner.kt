@@ -4,10 +4,13 @@ import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbEndpoint
+import android.hardware.usb.UsbRequest
 import android.os.Process
 import android.util.Log
 import us.copix.meshrelay.feeder.plan.Profile
+import java.nio.ByteBuffer
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeoutException
 
 /**
  * RTL2832U + R820T/R828D. Programs the demod and tuner over vendor USB control
@@ -393,30 +396,81 @@ class RtlSdrTuner(
                 Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             } catch (_: Exception) {
             }
-            val raw = ByteArray(CHUNK_BYTES)
-            var windowStart = System.nanoTime()
-            var windowBytes = 0L
-            while (running) {
-                val n = try {
-                    connection.bulkTransfer(ep, raw, raw.size, 250)
-                } catch (_: Exception) {
-                    -1
+            val requests = ArrayList<UsbRequest>(TRANSFER_COUNT)
+            try {
+                repeat(TRANSFER_COUNT) {
+                    val req = UsbRequest()
+                    if (!req.initialize(connection, ep)) {
+                        req.close()
+                        return@repeat
+                    }
+                    val buf = ByteBuffer.allocateDirect(CHUNK_BYTES)
+                    req.clientData = buf
+                    if (req.queue(buf)) requests += req else req.close()
                 }
-                if (n < 4) continue
-                usbFrames++
-                windowBytes += n
-                deliver(raw, n)
-                val now = System.nanoTime()
-                if (now - windowStart >= 1_000_000_000L) {
-                    liveMsps = windowBytes / 2.0 / ((now - windowStart) / 1e9) / 1e6
-                    windowStart = now
-                    windowBytes = 0
+                if (requests.isEmpty()) {
+                    status = "rtl-usb-queue-failed"
+                    return
                 }
+                Log.i(TAG, "reader queued ${requests.size} x $CHUNK_BYTES bytes")
+                var windowStart = System.nanoTime()
+                var windowBytes = 0L
+                while (running) {
+                    val done = try {
+                        connection.requestWait(250)
+                    } catch (_: TimeoutException) {
+                        null
+                    } ?: continue
+                    val buf = done.clientData as? ByteBuffer ?: continue
+                    val n = buf.position()
+                    if (n >= 4) {
+                        usbFrames++
+                        windowBytes += n
+                        deliver(buf, n)
+                    }
+                    buf.clear()
+                    if (running && !done.queue(buf)) {
+                        Log.w(TAG, "requeue failed")
+                        requests.remove(done)
+                        done.close()
+                        if (requests.isEmpty()) break
+                    }
+                    val now = System.nanoTime()
+                    if (now - windowStart >= 1_000_000_000L) {
+                        liveMsps = windowBytes / 2.0 / ((now - windowStart) / 1e9) / 1e6
+                        windowStart = now
+                        windowBytes = 0
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "rtl reader stopped", e)
+            } finally {
+                requests.forEach {
+                    try {
+                        it.cancel()
+                    } catch (_: Exception) {
+                    }
+                }
+                var pending = requests.size
+                while (pending > 0) {
+                    val r = try {
+                        connection.requestWait(100)
+                    } catch (_: Exception) {
+                        null
+                    } ?: break
+                    if (r in requests) pending--
+                }
+                requests.forEach {
+                    try {
+                        it.close()
+                    } catch (_: Exception) {
+                    }
+                }
+                liveMsps = 0.0
             }
-            liveMsps = 0.0
         }
 
-        private fun deliver(raw: ByteArray, n: Int) {
+        private fun deliver(buf: ByteBuffer, n: Int) {
             val pairs = n / 2
             val chunk = free.poll()
             if (chunk == null) {
@@ -425,10 +479,10 @@ class RtlSdrTuner(
             }
             val count = minOf(pairs * 2, chunk.size)
             var o = 0
-            var i = 0
-            while (o < count) {
-                chunk[o++] = ((raw[i++].toInt() and 0xff) - 127.5f) / 128f
-                chunk[o++] = ((raw[i++].toInt() and 0xff) - 127.5f) / 128f
+            buf.rewind()
+            while (o < count && buf.remaining() > 0) {
+                val b = buf.get().toInt() and 0xff
+                chunk[o++] = (b - 127.5f) / 128f
             }
             val out = if (count == chunk.size) chunk else chunk.copyOf(count).also { recycle(chunk) }
             if (!ready.offer(out)) {
@@ -464,6 +518,7 @@ class RtlSdrTuner(
         private const val CHUNK_BYTES = 16 * 1024
         private const val CHUNK_FLOATS = CHUNK_BYTES
         private const val POOL = 24
+        private const val TRANSFER_COUNT = 8
 
         private val FIR = intArrayOf(
             -54, -36, -41, -40, -32, -14, 14, 53,

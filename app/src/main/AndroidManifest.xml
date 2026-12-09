@@ -47,11 +47,6 @@
                 android:resource="@xml/usb_device_filter" />
         </activity>
 
-        <activity
-            android:name=".ui.AboutActivity"
-            android:exported="false"
-            android:parentActivityName=".ui.MainActivity" />
-
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
