@@ -6,6 +6,7 @@ import org.junit.Test
 import us.copix.meshrelay.feeder.config.Channel
 import us.copix.meshrelay.feeder.config.FeederConfig
 import us.copix.meshrelay.feeder.config.RadioSystem
+import us.copix.meshrelay.feeder.config.Receiver
 import us.copix.meshrelay.feeder.config.UsbDeviceInfo
 import us.copix.meshrelay.feeder.config.receiveMhz
 import us.copix.meshrelay.feeder.config.receiveMhzList
@@ -179,5 +180,45 @@ class PlannerTest {
         val a = Planner.plan(cfg, usb)
         assertEquals(1, a.receivers.count { it.status == "In use" })
         assertTrue(a.channels.all { it.receiverId == "r2" })
+    }
+
+    @Test
+    fun pinKeepsChannelOnThatStick() {
+        val cfg = FeederConfig(
+            channels = listOf(
+                Channel(id = "pd", name = "Police", frequencyMhz = 155.415, enabled = true, stickSerial = "dmr"),
+                Channel(id = "sh", name = "Sheriff", frequencyMhz = 155.535, enabled = true),
+            ),
+            receivers = listOf(
+                Receiver(serial = "dmr", label = "City DMR RTL", profile = "rtlsdr", locked = true, centerMhz = 155.55),
+            ),
+        )
+        val usb = listOf(
+            UsbDeviceInfo(id = "rtl", name = "RTL", serial = "dmr", profile = "rtlsdr"),
+            UsbDeviceInfo(id = "air", name = "Airspy", serial = "air", profile = "airspy_mini"),
+        )
+        val a = Planner.plan(cfg, usb)
+        val pd = a.channels.first { it.channelId == "pd" }
+        assertEquals("rtl", pd.receiverId)
+        assertEquals("Listening", pd.status)
+        assertEquals("air", a.channels.first { it.channelId == "sh" }.receiverId)
+    }
+
+    @Test
+    fun pinOutsideTheStickIsOutOfBounds() {
+        val cfg = FeederConfig(
+            channels = listOf(
+                Channel(id = "uhf", name = "Rescue", frequencyMhz = 453.3625, enabled = true, stickSerial = "dmr"),
+            ),
+            receivers = listOf(
+                Receiver(serial = "dmr", label = "City DMR RTL", profile = "rtlsdr", locked = true, centerMhz = 155.55),
+            ),
+        )
+        val usb = listOf(UsbDeviceInfo(id = "rtl", name = "RTL", serial = "dmr", profile = "rtlsdr"))
+        val a = Planner.plan(cfg, usb)
+        val ch = a.channels.first()
+        assertEquals("", ch.receiverId)
+        assertEquals("Out of bounds", ch.status)
+        assertTrue(ch.reason.contains("453.3625"))
     }
 }

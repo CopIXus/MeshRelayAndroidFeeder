@@ -87,6 +87,8 @@ object Planner {
         val channelOut = mutableMapOf<String, ChannelOut>()
         val usedIds = mutableSetOf<String>()
 
+        placePinned(config, sticks, remaining, used, channelOut, usedIds)
+
         // Prefer locked sticks first — digital channels need every system site in-band.
         // role=dmr sticks claim first and stay digital-only (Linux SDRTrunk parity:
         // dedicated city DMR stick must not lose Paty/Milligan to a wider Airspy pack).
@@ -168,6 +170,64 @@ object Planner {
             moreReceiversNeeded = if (waiting.isEmpty()) 0 else 1,
             moreReceiverProfile = waiting.firstOrNull()?.neededProfile.orEmpty(),
         )
+    }
+
+    private fun placePinned(
+        config: FeederConfig,
+        sticks: List<StickIn>,
+        remaining: MutableList<Channel>,
+        used: MutableList<ReceiverOut>,
+        channelOut: MutableMap<String, ChannelOut>,
+        usedIds: MutableSet<String>,
+    ) {
+        val groups = remaining.filter { it.stickSerial.isNotBlank() }.groupBy { it.stickSerial }
+        for ((serial, pinned) in groups) {
+            val stick = sticks.find { it.serial == serial }
+            if (stick == null || stick.id in usedIds) {
+                pinned.forEach { ch ->
+                    channelOut[ch.id] = ChannelOut(
+                        channelId = ch.id,
+                        status = "Stick missing",
+                        reason = "Pinned stick $serial is not attached",
+                    )
+                }
+                remaining.removeAll(pinned)
+                continue
+            }
+            val sites = pinned.flatMap { it.receiveMhzList(config) }.distinct()
+            val center = if (stick.locked && stick.lockedCenter > 0.0) {
+                stick.lockedCenter
+            } else {
+                findCenter(stick.profile, sites)
+            }
+            val unfit = if (center == null) sites else sites.filter { !freqFits(stick.profile, center, it) }
+            if (center == null || unfit.isNotEmpty()) {
+                val where = stick.label.ifBlank { stick.serial }
+                val detail = if (center == null) {
+                    "Pinned channels do not fit together on $where"
+                } else {
+                    unfit.joinToString(", ") { "%.4f MHz".format(it) } +
+                        " outside $where at %.3f".format(center)
+                }
+                pinned.forEach { ch ->
+                    channelOut[ch.id] = ChannelOut(
+                        channelId = ch.id,
+                        status = "Out of bounds",
+                        reason = detail,
+                    )
+                }
+                remaining.removeAll(pinned)
+                continue
+            }
+            val extras = remaining.filter { ch ->
+                ch.stickSerial.isBlank() &&
+                    (!stick.role.equals("dmr", ignoreCase = true) || ch.digital) &&
+                    ch.receiveMhzList(config).all { freqFits(stick.profile, center, it) }
+            }
+            place(config, stick, center, pinned + extras, used, channelOut, usedIds)
+            remaining.removeAll(pinned)
+            remaining.removeAll(extras)
+        }
     }
 
     private fun place(

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Mesh Relay Feeder</title>
-<link rel="stylesheet" href="/assets/style.css?v=1.46">
+<link rel="stylesheet" href="/assets/style.css?v=1.54">
 </head>
 <body>
 <div class="app">
@@ -55,85 +55,56 @@
 </div>
 
 <div id="viewSetup" class="hide">
-<div class="sh"><span>Configuration</span>
-<button type="button" class="s" id="expandAll">Expand all</button>
-<button type="button" class="s" id="collapseAll">Collapse all</button></div>
-
-<section class="card cl open" id="c_ch">
+<section class="card" id="c_ch">
 <h2><span>Channels</span><small id="s_ch"></small></h2>
-<div class="body">
-<p class="hint">Start empty. Add your own frequencies. Status pills show whether a stick fits — they are not choices.</p>
-<div id="chEditors"></div>
-<div class="row">
-<button type="button" class="s" id="addChannel">Add channel</button>
-<button type="button" class="s" id="addVhfMutual">Add VHF mutual-aid presets</button>
-<button type="button" class="s" id="addUhfMutual">Add UHF mutual-aid presets</button>
-<button type="button" class="s" id="addAirband">Add 0A9 / TRI airband</button>
-</div>
-</div></section>
+<div id="chEditors" class="setup-cards"></div>
+<div class="row"><button type="button" class="s" id="addChannel">Add channel</button></div>
+</section>
 
-<section class="card cl open" id="c_rx">
+<section class="card" id="c_rx">
 <h2><span>Receivers</span><small id="s_rx"></small></h2>
-<div class="body">
-<p class="hint">Configured sticks vs USB attached. Missing serials are flagged. Spare sticks show as <b>Not needed</b>.</p>
-<div id="rxInventory" class="rxstrip hint">Loading…</div>
-<div id="rxEditors"></div>
-</div></section>
+<p class="hint">Name each stick here. The channel list uses that name when you pin a frequency.</p>
+<div id="rxInventory" class="setup-cards"></div>
+<div class="row"><button type="button" class="s" id="addReceiver">Add receiver</button></div>
+</section>
 
-<section class="card cl" id="c_sysdig">
+<section class="card" id="c_sysdig">
 <h2><span>Digital systems</span><small id="s_sysdig"></small></h2>
-<div class="body">
-<div id="sysEditors"></div>
+<div id="sysEditors" class="setup-cards"></div>
 <div class="row"><button type="button" class="s" id="addSystem">Add system</button></div>
-</div></section>
+</section>
 
-<section class="card cl open" id="c_srv">
+<section class="card" id="c_srv">
 <h2><span>MeshRelay servers</span><small id="s_srv"></small></h2>
-<div class="body">
-<p class="hint">Point this feeder at your own MeshRelay Server. Optional Zello inject is a second login to the same server.</p>
-<div id="srvEditors"></div>
+<p class="hint">Point this feeder at your MeshRelay server. Zello inject is a second login on the same server.</p>
+<div id="srvEditors" class="setup-cards"></div>
 <div class="row"><button type="button" class="s" id="addServer">Add server</button></div>
-</div></section>
+</section>
 
-<section class="card cl" id="c_dig">
+<section class="card" id="c_dig">
 <h2><span>Digital routes</span><small id="s_dig"></small></h2>
-<div class="body">
-<p class="hint">Map talkgroups to channels. Decoder runs in this app.</p>
-<div id="digRoutes"></div>
+<div id="digRoutes" class="setup-cards"></div>
 <div class="row"><button type="button" class="s" id="addDigRoute">Add route</button></div>
-</div></section>
+</section>
 
-<section class="card cl" id="c_tak">
-<h2><span>TAK Server</span><small id="s_tak"></small></h2>
-<div class="body">
-<div class="g">
-<div><label class="sw"><input type="checkbox" id="tak_en"><i></i>Enable TAK GPS</label></div>
-<div><label class="l">Host</label><input id="tak_host" placeholder="tak.example.org"></div>
-<div><label class="l">CoT TLS port</label><input id="tak_port" type="number" value="8089"></div>
-<div><label class="l">Callsign prefix</label><input id="tak_cs" placeholder="UNIT"></div>
-<div class="full"><label class="l">Allowlist radio IDs (comma-separated)</label><input id="tak_allow" placeholder="1234567,7654321"></div>
-</div>
-</div></section>
+<section class="card" id="c_tak">
+<h2><span>TAK Server</span></h2>
+<div id="takCard" class="setup-cards"></div>
+</section>
 
-<section class="card cl open" id="c_sys">
-<h2><span>System</span><small id="s_sys"></small></h2>
-<div class="body">
-<div class="g">
-<div><label class="l">Listen address</label><input id="listen" value="0.0.0.0:8820"></div>
-<div><label class="l">Opus Hz</label><select id="opus_hz"><option>16000</option><option>32000</option></select></div>
-<div><label class="l">Pre-roll ms</label><input id="preroll" type="number" value="400"></div>
-<div><label class="l">Hang ms</label><input id="hang" type="number" value="800"></div>
-<div class="full"><label class="l">Name</label><input id="ui_title" maxlength="80" placeholder="Mesh Relay Feeder"><p class="hint" id="saveState"></p></div>
-</div>
+<section class="card" id="c_sys">
+<h2><span>System</span></h2>
+<div id="sysCard" class="setup-cards"></div>
 <div class="m" id="sysMet" style="margin-top:12px"></div>
 <p class="hint" id="cfgSource"></p>
+<p class="hint" id="saveState"></p>
 <p class="hint"><span class="bd">Receive only</span> Transmit stays disarmed on this build.</p>
 <div class="row">
 <label class="s" style="cursor:pointer">Upload JSON<input id="uploadCfg" type="file" accept="application/json,.json" hidden></label>
 <button type="button" class="s" id="pauseBtn">Pause</button>
 <button type="button" class="s" id="resumeBtn">Resume</button>
 </div>
-</div></section>
+</section>
 
 <div class="row savebar hide" id="savebar">
 <button type="button" class="s save-primary" id="saveCfg">Save</button>
@@ -194,6 +165,18 @@
     </div>
   </div>
 </div>
-<script src="/assets/app.js?v=1.46"></script>
+<div id="editModal" class="modal hide" role="dialog" aria-modal="true" aria-labelledby="editTitle">
+  <div class="modal-card wide">
+    <h3 id="editTitle">Edit</h3>
+    <div id="editBody"></div>
+    <p id="editError" class="stick-fit bad hide"></p>
+    <div class="row">
+      <button type="button" class="s save-primary" id="editSave">Save</button>
+      <button type="button" class="s danger" id="editRemove">Remove</button>
+      <button type="button" class="s" id="editCancel">Cancel</button>
+    </div>
+  </div>
+</div>
+<script src="/assets/app.js?v=1.54"></script>
 </body>
 </html>

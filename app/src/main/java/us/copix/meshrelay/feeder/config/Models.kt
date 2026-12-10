@@ -55,6 +55,8 @@ data class Channel(
     @SerialName("system_id") val systemId: String = "",
     val talkgroup: String = "",
     val priority: Int = 50,
+    /** Blank = planner may move this channel. A receiver serial pins it to that stick. */
+    @SerialName("stick_serial") val stickSerial: String = "",
     @SerialName("device_id") val deviceId: String = "",
     val lat: Double? = null,
     val lon: Double? = null,

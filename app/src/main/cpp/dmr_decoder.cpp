@@ -384,12 +384,14 @@ public:
 
         d2_ = std::max(1, static_cast<int>(r1 / kDemodRate));
         r2_ = r1 / d2_;
-        // Channel filter ~5.1 kHz pass / 6.5 kHz stop (SDRTrunk DMRDecoder parity).
+        // Wide enough for an RTL that is tens of ppm off. Paty is 135 kHz from
+        // the stick center; a 6.5 kHz filter was dropping that signal before
+        // the sync detector ever saw it. AFC below removes the residual.
         int taps = static_cast<int>(std::ceil(3.3 * r1 / 2800.0)) | 1;
         taps = std::max(21, std::min(161, taps));
         taps_.resize(static_cast<size_t>(taps));
-        const double fPass = 5100.0 / r1;
-        const double fStop = 6500.0 / r1;
+        const double fPass = 15000.0 / r1;
+        const double fStop = 20000.0 / r1;
         const int mid = taps / 2;
         double sum = 0.0;
         for (int i = 0; i < taps; ++i) {
@@ -412,6 +414,8 @@ public:
         step48_ = r2_ / kDemodRate;
         tNext_ = 0.0;
         prevHz_ = 0.0f;
+        dcHz_ = 0.0;
+        afcArmed_ = false;
         ALOGI("front end fs=%.0f off=%.0f d1=%d d2=%d r2=%.1f taps=%d", fs, offsetHz, d1_, d2_, r2_, taps);
     }
 
@@ -490,6 +494,12 @@ private:
         prevI_ = yi;
         float det = (dot == 0.0f && cross == 0.0f) ? 0.0f : std::atan2(cross, dot);
         float hz = static_cast<float>(det * r2_ / (2.0 * kPi));
+        // AFC stays off until the first sync. Before that, noise walks dcHz_
+        // and the 4FSK signs never match.
+        if (afcArmed_ && rfFloor_ > 0.0 && rfPow_ > rfFloor_ * 4.0) {
+            dcHz_ += (static_cast<double>(hz) - dcHz_) * 7e-5;
+        }
+        if (afcArmed_) hz -= static_cast<float>(dcHz_);
 
         const double p = static_cast<double>(yr) * yr + static_cast<double>(yi) * yi;
         rfPow_ = rfPow_ * 0.995 + p * 0.005;
@@ -530,12 +540,15 @@ private:
     double step48_ = 1.0;
     double tNext_ = 0.0;
     float prevHz_ = 0.0f;
+    double dcHz_ = 0.0;
+    bool afcArmed_ = false;
     double rfPow_ = 0.0;
     double rfFloor_ = 0.0;
     float rfDb_ = -99.0f;
 
 public:
     float rfDb() const { return rfDb_; }
+    void armAfc() { afcArmed_ = true; }
 };
 
 // ---------------------------------------------------------------------------
@@ -879,6 +892,7 @@ private:
     void onSync(int64_t ref, int patternIdx, float hi, float lo) {
         const SyncPattern& pat = kPatterns[patternIdx];
         syncCount++;
+        fe_.armAfc();
         if (pat.voice) voiceSyncCount++;
         else dataSyncCount++;
         if (lastSync_ >= 0) {
@@ -906,6 +920,13 @@ private:
                 long kr = std::lround(k);
                 if (std::fabs(k - kr) * kHalfSpacing < 60.0) {
                     int pred = bsRefSlot_ ^ static_cast<int>(kr & 1);
+                    const bool bothLive = slots_[0].callActive && slots_[1].callActive;
+                    if (bothLive && pred != tc) {
+                        // Police and Fire up together. A guessed slot pours one
+                        // call's AMBE into the other's vocoder and both sound garbled.
+                        // Drop this burst instead of crossing them.
+                        return;
+                    }
                     if (pred == tc) {
                         bsVote_ = std::min(bsVote_ + 1, 8);
                         slot = pred;
@@ -972,8 +993,10 @@ private:
 
     void decodeBurst(const BurstEvent& ev) {
         SlotState& st = slots_[ev.slot];
-        float mid = ev.burst > 0 ? st.mid : ev.mid;
-        float half = ev.burst > 0 ? st.half : ev.half;
+        // Levels captured with this burst. A later sync rewrites st.mid, and
+        // slicing voice with those levels garbles AMBE.
+        float mid = ev.mid;
+        float half = ev.half;
         if (half < 100.0f) return;
         uint8_t bits[264];
         float errSum = 0.0f;
@@ -1172,6 +1195,14 @@ private:
                                        &st.cur, &st.prev, &st.prevEnh, 3);
         st.voiceErrs += errs2;
         voiceErrsTotal += errs2;
+        // mbelib writes exact silence after repeated bad frames. That mute is
+        // the chop. Replay the last voiced 20 ms instead of a hole.
+        float energy = 0.0f;
+        for (int i = 0; i < 160; ++i) energy += out8k[i] * out8k[i];
+        if (energy == 0.0f && st.pcm.size() >= 320) {
+            st.pcm.insert(st.pcm.end(), st.pcm.end() - 320, st.pcm.end());
+            return;
+        }
         st.pcm.reserve(st.pcm.size() + 320);
         float last = st.lastSample;
         for (int i = 0; i < 160; ++i) {

@@ -788,6 +788,9 @@ class FeederEngine(private val context: Context) {
         outOfBand: Boolean,
     ): String {
         if (!ch.enabled) return ""
+        if (assigned != null && assigned.receiverId.isBlank() && assigned.reason.isNotBlank()) {
+            return assigned.reason
+        }
         val tuner = assigned?.receiverId?.takeIf { it.isNotEmpty() }?.let { tuners[it] }
         val tunerFault = tuner?.fault().orEmpty()
         if (tuner == null || tunerFault.isNotBlank()) {
@@ -968,8 +971,9 @@ class FeederEngine(private val context: Context) {
                     digitalByHz.getOrPut(hz) { linkedSetOf() }.add(ch.id)
                 }
             }
-            // Drain queued IQ. When the Airspy backs up, prefer DMR over analog so
-            // Police/Fire voice is not chewed by NFM + cold-site decode + capture.
+            // Drain queued IQ. Paty stays on every chunk. While a DMR call is
+            // actually in voice, analog gate/Opus yields so Sheriff/Detention
+            // on this same stick do not delay the Police packets.
             val started = System.nanoTime()
             var chunk = 0
             val budgetUs = if (tuner.queueDepth() > 32) TICK_CATCHUP_US else TICK_BUDGET_US
@@ -979,22 +983,9 @@ class FeederEngine(private val context: Context) {
                 if (iq.size < 4) break
                 chunk++
                 try {
-                    val runAnalog = multi != null && !behind
-                    if (runAnalog) {
-                        val pcmMap = multi!!.process(iq)
-                        for ((chId, db) in multi.rfLevels()) {
-                            channelRuntime[chId]?.rfDb = db
-                        }
-                        for ((chId, pcm) in pcmMap) {
-                            handleAnalog(chId, pcm, now, tuner)
-                            if (chunk % 4 == 0) captureAnalog(chId, pcm)
-                        }
-                    } else if (multi != null && chunk % 8 == 0) {
-                        // Keep RF meters alive while catching up; skip gate/Opus.
-                        multi.process(iq)
-                        for ((chId, db) in multi.rfLevels()) {
-                            channelRuntime[chId]?.rfDb = db
-                        }
+                    val dmrVoice = digitalChans.any { ch ->
+                        val heard = channelRuntime[ch.id]?.lastHeardAt ?: 0L
+                        heard > 0L && now - heard < 1_500L
                     }
                     if (digitalByHz.isNotEmpty()) {
                         for ((hz, ids) in digitalByHz) {
@@ -1015,8 +1006,25 @@ class FeederEngine(private val context: Context) {
                                 cfg,
                                 now,
                                 ids,
-                                captureIq = !behind && (chunk % 8 == 0),
+                                captureIq = !behind && !dmrVoice && (chunk % 8 == 0),
                             )
+                        }
+                    }
+                    val runAnalog = multi != null && !behind && !dmrVoice
+                    if (runAnalog) {
+                        val pcmMap = multi!!.process(iq)
+                        for ((chId, db) in multi.rfLevels()) {
+                            channelRuntime[chId]?.rfDb = db
+                        }
+                        for ((chId, pcm) in pcmMap) {
+                            handleAnalog(chId, pcm, now, tuner)
+                            if (chunk % 4 == 0) captureAnalog(chId, pcm)
+                        }
+                    } else if (multi != null && chunk % 8 == 0) {
+                        // Keep RF meters alive while DMR voice or catch-up owns the tick.
+                        multi.process(iq)
+                        for ((chId, db) in multi.rfLevels()) {
+                            channelRuntime[chId]?.rfDb = db
                         }
                     }
                 } finally {
@@ -1115,8 +1123,8 @@ class FeederEngine(private val context: Context) {
         // on every sync ran that mixer on most chunks and jittered the voice path.
         // Keep the 1/8 throttle, and still grab a chunk when voice PCM is released.
         val captureId = "dmr-%.4f".format(receiveMhz)
+        capture.ensure(captureId, 48000, 2, 90)
         if (captureIq || result.calls.isNotEmpty()) {
-            capture.ensure(captureId, 48000, 2, 90)
             captureDmrIq(captureId, iq, sampleRate, offsetHz)
         }
         dmrCaptureAlias[captureId] = channelIds.toList()

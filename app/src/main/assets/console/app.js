@@ -1,5 +1,6 @@
 const VIEW_KEY = 'mrsf_view';
 let cfg = null;
+let lastStatus = null;
 let timer = null;
 let dirty = false;
 let suppressDirty = false;
@@ -400,7 +401,7 @@ function renderChannels(chans) {
     ).join('') : '<p class="hint">No active channels.</p>';
     table.innerHTML = '<table class="livech"><thead><tr>' +
       '<th class="nm">Name</th><th class="num">Calls</th><th class="num">dB</th><th class="num">Last</th>' +
-      '<th class="mesh">Mesh</th><th class="qual">Qual</th><th class="traf">Traffic</th><th class="st">State</th>' +
+      '<th class="mesh">Mesh</th><th class="qual">Quality</th><th class="traf">Traffic</th><th class="st">State</th>' +
       '</tr></thead><tbody>' +
       active.map((c) =>
         `<tr data-id="${esc(c.id)}">` +
@@ -626,7 +627,12 @@ function renderLive(st) {
   const audioCh = ((st.audio || {}).channels || []);
   const audioById = {};
   audioCh.forEach((c) => { audioById[c.id] = c; });
-  const chans = (st.channels || []).slice().sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+  const chans = (st.channels || []).slice().sort((a, b) => {
+    const pa = priorityOf(a.id);
+    const pb = priorityOf(b.id);
+    if (pa !== pb) return pa - pb;
+    return String(a.name || '').localeCompare(String(b.name || ''));
+  });
   chans.forEach((c) => {
     c.session_online = onlineByCh[c.id] || (audioById[c.id] && audioById[c.id].session_online);
     if (audioById[c.id]) {
@@ -637,200 +643,735 @@ function renderLive(st) {
   renderChannels(chans);
 }
 
-function channelEditor(c, i) {
-  return `<div class="chn" data-i="${i}"><div class="g">
-    <div class="full"><label class="l">Name</label><input data-f="name" value="${esc(c.name)}" placeholder="Dispatch"></div>
-    <div><label class="l">ID</label><input data-f="id" value="${esc(c.id)}" placeholder="dispatch"></div>
-    <div><label class="l">MHz</label><input data-f="frequency_mhz" type="number" step="0.0001" value="${c.frequency_mhz ?? ''}" placeholder="154.000"></div>
-    <div><label class="l">Mode</label><select data-f="mode">
-      <option value="NFM" ${(c.mode||'NFM')==='NFM'?'selected':''}>NFM</option>
-      <option value="AM" ${c.mode==='AM'?'selected':''}>AM (airband)</option>
-    </select></div>
-    <div><label class="l">Tone</label><select data-f="tone_type">
-      <option value="none" ${c.tone_type==='none'?'selected':''}>None / CSQ</option>
-      <option value="ctcss" ${c.tone_type==='ctcss'?'selected':''}>CTCSS</option>
-      <option value="dcs" ${c.tone_type==='dcs'?'selected':''}>DCS</option>
-    </select></div>
-    <div><label class="l">Tone Hz</label><input data-f="tone_hz" type="number" step="0.1" value="${c.tone_hz ?? ''}"></div>
-    <div><label class="l">DCS code</label><input data-f="dcs_code" value="${esc(c.dcs_code||'')}"></div>
-    <div><label class="l">Talkgroup</label><input data-f="talkgroup" value="${esc(c.talkgroup||'')}"></div>
-    <div><label class="l">System ID</label><input data-f="system_id" value="${esc(c.system_id||'')}"></div>
-    <div><label class="l">Priority</label><input data-f="priority" type="number" value="${c.priority ?? 50}"></div>
-  </div>
-  <div class="row">
-    <label class="sw"><input type="checkbox" data-f="enabled" ${c.enabled?'checked':''}><i></i>Enabled</label>
-    <label class="sw"><input type="checkbox" data-f="digital" ${c.digital?'checked':''}><i></i>Digital</label>
-    <button type="button" class="s danger" data-rm-ch="${i}">Remove</button>
-  </div></div>`;
+let editMeta = null;
+let channelDragging = false;
+
+function summaryCard(title, sub, kind, index) {
+  return `<div class="setup-card"><div><b>${esc(title || 'Untitled')}</b><em>${esc(sub || '')}</em></div>` +
+    `<button type="button" class="s" data-edit="${esc(kind)}" data-i="${index}">Edit</button></div>`;
 }
 
-function serverEditor(s, i) {
-  const feeds = (s.feeds||[]).map((f,j) => feedRow(i,j,f)).join('');
-  return `<div class="chn" data-si="${i}"><div class="g">
-    <div><label class="l">ID</label><input data-sf="id" value="${esc(s.id)}" placeholder="primary"></div>
-    <div><label class="l">Host</label><input data-sf="host" value="${esc(s.host)}" placeholder="meshrelay.example.com"></div>
-    <div><label class="l">UDP port</label><input data-sf="port" type="number" value="${s.port||5000}"></div>
-    <div><label class="l">Agency ID</label><input data-sf="agency" value="${esc(s.agency||'')}"></div>
-  </div><h3>Feeds</h3>${feeds}
-  <div class="row"><button type="button" class="s" data-add-feed="${i}">Add feed</button>
-  <button type="button" class="s" data-rm-srv="${i}">Remove server</button></div></div>`;
+function channelCard(c, index) {
+  return `<div class="setup-card ch-card" data-ch-id="${esc(c.id)}">` +
+    `<span class="drag" draggable="true" title="Drag to set priority" aria-hidden="true">⋮⋮</span>` +
+    `<div class="ch-card-body"><b>${esc(c.name || 'Channel')}</b><em>${esc(channelSummary(c))}</em></div>` +
+    `<button type="button" class="icon-btn" data-edit="channel" data-i="${index}" aria-label="Edit channel">` +
+    `<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3 17.25V21h3.75L17.8 9.94l-3.75-3.75L3 17.25zM20.7 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg>` +
+    `</button></div>`;
+}
+
+function bindChannelDrag(root) {
+  if (!root) return;
+  let dragId = '';
+  root.querySelectorAll('.ch-card').forEach((card) => {
+    const handle = card.querySelector('.drag');
+    if (!handle) return;
+    handle.addEventListener('dragstart', (e) => {
+      dragId = card.dataset.chId || '';
+      channelDragging = true;
+      e.dataTransfer.effectAllowed = 'move';
+      try { e.dataTransfer.setData('text/plain', dragId); } catch (_) {}
+    });
+    handle.addEventListener('dragend', () => { channelDragging = false; card.classList.remove('drag-over'); });
+    card.addEventListener('dragover', (e) => { e.preventDefault(); card.classList.add('drag-over'); });
+    card.addEventListener('dragleave', () => card.classList.remove('drag-over'));
+    card.addEventListener('drop', (e) => {
+      e.preventDefault();
+      card.classList.remove('drag-over');
+      channelDragging = false;
+      const target = card.dataset.chId || '';
+      if (!dragId || dragId === target) return;
+      const list = (cfg.channels || []).slice().sort(byPriority);
+      const from = list.findIndex((c) => c.id === dragId);
+      const to = list.findIndex((c) => c.id === target);
+      if (from < 0 || to < 0) return;
+      const moved = list.splice(from, 1)[0];
+      list.splice(to, 0, moved);
+      list.forEach((c, i) => { c.priority = i + 1; });
+      cfg.channels = list;
+      renderSetup();
+      setDirty(true);
+    });
+  });
+}
+
+function fl(label, inner, wide) {
+  return `<label class="fl${wide ? ' full' : ''}"><span>${label}</span>${inner}</label>`;
+}
+
+function channelFreqsOf(c) {
+  if (!c || !c.digital) {
+    const mhz = Number(c && c.frequency_mhz);
+    return mhz > 0 ? [mhz] : [];
+  }
+  const sys = ((cfg && cfg.systems) || []).find((s) => s.id === c.system_id);
+  const listed = ((sys && sys.frequencies_mhz) || []).filter((f) => f > 0);
+  if (listed.length) return listed;
+  const mhz = Number(c.frequency_mhz);
+  return mhz > 0 ? [mhz] : [];
+}
+
+function priorityOf(id) {
+  const row = ((cfg && cfg.channels) || []).find((c) => c.id === id);
+  const n = row ? Number(row.priority) : 0;
+  return Number.isFinite(n) ? n : 0;
+}
+
+function byPriority(a, b) {
+  const d = priorityOf(a.id) - priorityOf(b.id);
+  if (d) return d;
+  return String(a.name || '').localeCompare(String(b.name || ''));
+}
+
+function liveStickName(c) {
+  const live = ((lastStatus && lastStatus.channels) || []).find((x) => x.id === c.id);
+  const rxId = live && live.receiver_id;
+  if (rxId) {
+    const rx = ((lastStatus && lastStatus.receivers) || []).find((r) => r.id === rxId);
+    if (rx && (rx.label || rx.id)) return rx.label || rx.id;
+  }
+  if (c.stick_serial) {
+    const rec = ((cfg && cfg.receivers) || []).find((r) => String(r.serial || '') === String(c.stick_serial));
+    if (rec) return rec.label || rec.serial;
+    return c.stick_serial;
+  }
+  return '';
+}
+
+function channelSummary(c) {
+  const freqs = channelFreqsOf(c);
+  const bits = [];
+  if (freqs.length) bits.push(freqs.map((f) => Number(f).toFixed(4)).join(' / '));
+  bits.push(c.digital ? 'DMR' : (c.mode || 'NFM'));
+  if (!c.digital && c.tone_type === 'ctcss' && c.tone_hz) bits.push('CTCSS ' + c.tone_hz);
+  else if (!c.digital && c.tone_type === 'dcs') bits.push('DCS ' + (c.dcs_code || ''));
+  else if (!c.digital) bits.push('CSQ');
+  if (c.talkgroup) bits.push('TG ' + c.talkgroup);
+  const stick = liveStickName(c);
+  bits.push(stick || 'Auto');
+  if (c.enabled === false) bits.push('disabled');
+  return bits.join(' · ');
+}
+
+function channelForm(c) {
+  c = c || {};
+  const sticks = stickChoices();
+  const stickOpts = sticks.map((s) =>
+    `<option value="${esc(s.serial)}" ${String(c.stick_serial || '') === s.serial ? 'selected' : ''}>${esc(s.label)}</option>`
+  ).join('');
+  return `<label class="fl ch-name"><span>Name</span><input data-f="name" value="${esc(c.name || '')}" placeholder="Dispatch"></label>
+    <div class="g">
+    ${fl('ID', `<input data-f="id" value="${esc(c.id || '')}" placeholder="dispatch">`)}
+    ${fl('MHz', `<input data-f="frequency_mhz" type="number" step="0.0001" value="${c.frequency_mhz ?? ''}" placeholder="154.000">`)}
+    ${fl('Mode', `<select data-f="mode">
+      <option value="NFM" ${(c.mode || 'NFM') === 'NFM' ? 'selected' : ''}>NFM</option>
+      <option value="AM" ${c.mode === 'AM' ? 'selected' : ''}>AM</option>
+    </select>`)}
+    ${fl('Tone', `<select data-f="tone_type">
+      <option value="none" ${(c.tone_type || 'none') === 'none' ? 'selected' : ''}>CSQ</option>
+      <option value="ctcss" ${c.tone_type === 'ctcss' ? 'selected' : ''}>CTCSS</option>
+      <option value="dcs" ${c.tone_type === 'dcs' ? 'selected' : ''}>DCS</option>
+    </select>`)}
+    ${fl('Tone Hz', `<input data-f="tone_hz" type="number" step="0.1" value="${c.tone_hz ?? ''}">`)}
+    ${fl('DCS', `<input data-f="dcs_code" value="${esc(c.dcs_code || '')}">`)}
+    ${fl('Talkgroup', `<input data-f="talkgroup" value="${esc(c.talkgroup || '')}">`)}
+    ${fl('System', `<input data-f="system_id" value="${esc(c.system_id || '')}">`)}
+    ${fl('Priority', `<input data-f="priority" type="number" value="${c.priority ?? 50}">`)}
+    ${fl('Stick', `<select data-f="stick_serial">${stickOpts}</select>`, true)}
+    </div>
+    <p class="stick-fit"></p>
+    <div class="row">
+      <label class="sw"><input type="checkbox" data-f="enabled" ${c.enabled !== false ? 'checked' : ''}><i></i>Enabled</label>
+      <label class="sw"><input type="checkbox" data-f="digital" ${c.digital ? 'checked' : ''}><i></i>Digital</label>
+    </div>`;
+}
+
+function stickChoices() {
+  const rows = [{ serial: '', label: 'Auto — planner may move this' }];
+  const seen = {};
+  ((cfg && cfg.receivers) || []).forEach((r) => {
+    const serial = String(r.serial || '').trim();
+    if (!serial || seen[serial]) return;
+    seen[serial] = true;
+    const locked = r.locked && r.center_mhz ? (' · ' + Number(r.center_mhz).toFixed(3) + ' MHz') : '';
+    rows.push({ serial, label: (r.label || serial) + locked });
+  });
+  const usb = (lastStatus && lastStatus.usb) || [];
+  usb.forEach((u) => {
+    const serial = String(u.serial || '').trim();
+    if (!serial || seen[serial]) return;
+    seen[serial] = true;
+    rows.push({ serial, label: (u.name || 'Stick') + ' · ' + serial });
+  });
+  return rows;
+}
+
+const STICK_PROFILES = {
+  rtlsdr: { span: 2.0, edge: 0.05, dc: 0.025, name: 'RTL-SDR' },
+  airspy_mini: { span: 4.8, edge: 0.05, dc: 0.025, name: 'Airspy Mini' },
+  airspy_r2: { span: 8.0, edge: 0.05, dc: 0.025, name: 'Airspy R2' },
+};
+
+function stickProfile(serial) {
+  const rec = ((cfg && cfg.receivers) || []).find((r) => String(r.serial || '') === serial);
+  const usb = ((lastStatus && lastStatus.usb) || []).find((u) => String(u.serial || '') === serial);
+  const key = String((rec && rec.profile) || (usb && usb.profile) || 'rtlsdr').toLowerCase();
+  if (key.indexOf('r2') >= 0) return STICK_PROFILES.airspy_r2;
+  if (key.indexOf('airspy') >= 0) return STICK_PROFILES.airspy_mini;
+  return STICK_PROFILES.rtlsdr;
+}
+
+function freqFitsStick(profile, center, freq) {
+  const half = profile.span / 2;
+  if (freq < center - half + profile.edge || freq > center + half - profile.edge) return false;
+  if (Math.abs(freq - center) < profile.dc) return false;
+  return true;
+}
+
+function centerFor(profile, freqs) {
+  if (!freqs.length) return null;
+  const mid = (Math.min.apply(null, freqs) + Math.max.apply(null, freqs)) / 2;
+  if (freqs.every((f) => freqFitsStick(profile, mid, f))) return mid;
+  const half = profile.span / 2;
+  const lo = Math.min.apply(null, freqs) - half + profile.edge;
+  const hi = Math.max.apply(null, freqs) + half - profile.edge;
+  if (lo > hi) return null;
+  for (let i = 0; i <= 200; i++) {
+    const c = lo + (hi - lo) * i / 200;
+    if (freqs.every((f) => freqFitsStick(profile, c, f))) return c;
+  }
+  return null;
+}
+
+function channelFreqsFromCard(card) {
+  const digital = !!(card.querySelector('[data-f="digital"]') || {}).checked;
+  const mhz = Number((card.querySelector('[data-f="frequency_mhz"]') || {}).value);
+  if (!digital) return mhz > 0 ? [mhz] : [];
+  const sysId = String((card.querySelector('[data-f="system_id"]') || {}).value || '').trim();
+  const sys = ((cfg && cfg.systems) || []).find((s) => s.id === sysId);
+  const listed = ((sys && sys.frequencies_mhz) || []).filter((f) => f > 0);
+  if (listed.length) return listed;
+  return mhz > 0 ? [mhz] : [];
+}
+
+function paintChannelCard(card) {
+  const name = ((card.querySelector('[data-f="name"]') || {}).value || '').trim() || 'Channel';
+  const sub = card.querySelector('.ch-sub');
+  const fitEl = card.querySelector('.stick-fit');
+  const freqs = channelFreqsFromCard(card);
+  const tone = (card.querySelector('[data-f="tone_type"]') || {}).value || 'none';
+  const toneHz = (card.querySelector('[data-f="tone_hz"]') || {}).value || '';
+  const tg = ((card.querySelector('[data-f="talkgroup"]') || {}).value || '').trim();
+  const digital = !!(card.querySelector('[data-f="digital"]') || {}).checked;
+  const bits = [];
+  if (freqs.length) bits.push(freqs.map((f) => Number(f).toFixed(4)).join(' / '));
+  bits.push(digital ? 'DMR' : ((card.querySelector('[data-f="mode"]') || {}).value || 'NFM'));
+  if (!digital && tone === 'ctcss' && toneHz) bits.push('CTCSS ' + toneHz);
+  else if (!digital && tone === 'dcs') bits.push('DCS');
+  else if (!digital) bits.push('CSQ');
+  if (tg) bits.push('TG ' + tg);
+  if (sub) sub.textContent = bits.join(' · ');
+  if (!fitEl) return;
+  const serial = (card.querySelector('[data-f="stick_serial"]') || {}).value || '';
+  if (!serial) {
+    fitEl.textContent = 'Auto. The planner puts this on a stick that can hold the frequency.';
+    fitEl.className = 'stick-fit';
+    return;
+  }
+  const choice = stickChoices().find((s) => s.serial === serial);
+  const label = choice ? choice.label.split(' · ')[0] : serial;
+  const rec = ((cfg && cfg.receivers) || []).find((r) => String(r.serial || '') === serial);
+  const profile = stickProfile(serial);
+  if (!freqs.length) {
+    fitEl.textContent = 'Add a frequency to see if it fits ' + label + '.';
+    fitEl.className = 'stick-fit';
+    return;
+  }
+  const locked = rec && rec.locked && rec.center_mhz > 0 ? Number(rec.center_mhz) : null;
+  const center = locked != null ? locked : centerFor(profile, freqs);
+  const bad = center == null ? freqs : freqs.filter((f) => !freqFitsStick(profile, center, f));
+  if (bad.length) {
+    fitEl.textContent = 'Out of bounds. ' + bad.map((f) => Number(f).toFixed(4)).join(', ') +
+      ' does not fit ' + label + ' (' + profile.name + ', ' + profile.span.toFixed(1) + ' MHz window' +
+      (center != null ? ' at ' + center.toFixed(3) : '') + ').';
+    fitEl.className = 'stick-fit bad';
+  } else {
+    fitEl.textContent = 'Fits on ' + label + ' at ' + center.toFixed(3) + ' MHz.';
+    fitEl.className = 'stick-fit ok';
+  }
+}
+
+function paintChannelCards() {
+  const root = $('editBody');
+  if (root && root.querySelector('[data-f="stick_serial"]')) paintChannelCard(root);
+}
+
+function readFields(root) {
+  const g = (n) => root.querySelector(`[data-f="${n}"]`);
+  const read = (n) => { const el = g(n); return el ? el.value : ''; };
+  return { g, read };
+}
+
+function readChannelForm(prev) {
+  const { g, read } = readFields($('editBody'));
+  let id = read('id').trim();
+  const name = read('name').trim() || 'Channel';
+  if (!id) id = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || ('ch_' + Date.now());
+  const mhzRaw = read('frequency_mhz').trim();
+  return {
+    ...(prev || {}),
+    id, name,
+    frequency_mhz: mhzRaw === '' ? NaN : Number(mhzRaw),
+    tone_type: read('tone_type') || 'none',
+    tone_hz: read('tone_hz').trim() === '' ? 0 : Number(read('tone_hz')),
+    dcs_code: read('dcs_code'),
+    talkgroup: read('talkgroup'),
+    system_id: read('system_id'),
+    priority: Number(read('priority') || 50),
+    enabled: !!(g('enabled') && g('enabled').checked),
+    digital: !!(g('digital') && g('digital').checked),
+    mode: read('mode') || 'NFM',
+    stick_serial: read('stick_serial') || '',
+  };
+}
+
+function receiverSummary(r, present) {
+  const bits = [r.serial || 'no serial', r.profile || 'rtlsdr'];
+  if (r.center_mhz) bits.push(Number(r.center_mhz).toFixed(3) + ' MHz');
+  if (r.role) bits.push(r.role);
+  bits.push(present ? 'attached' : 'not attached');
+  return bits.join(' · ');
+}
+
+function receiverForm(r) {
+  r = r || {};
+  const profile = r.profile || 'rtlsdr';
+  const opt = (v, label) => `<option value="${v}" ${profile === v ? 'selected' : ''}>${label}</option>`;
+  return `<div class="g">
+    ${fl('Name', `<input data-f="label" value="${esc(r.label || '')}" placeholder="City DMR">`)}
+    ${fl('Serial', `<input data-f="serial" value="${esc(r.serial || '')}" placeholder="USB serial">`)}
+    ${fl('Profile', `<select data-f="profile">${opt('rtlsdr', 'RTL-SDR')}${opt('airspy_mini', 'Airspy Mini')}${opt('airspy_r2', 'Airspy R2')}</select>`)}
+    ${fl('Role', `<input data-f="role" value="${esc(r.role || '')}" placeholder="dmr">`)}
+    ${fl('Center MHz', `<input data-f="center_mhz" type="number" step="0.0001" value="${r.center_mhz ?? ''}">`)}
+    ${fl('Gain', `<input data-f="gain" type="number" step="0.1" value="${r.gain ?? 32.8}">`)}
+    ${fl('PPM', `<input data-f="ppm" type="number" step="0.1" value="${r.ppm ?? 0}">`)}
+  </div>
+  <div class="row"><label class="sw"><input type="checkbox" data-f="locked" ${r.locked ? 'checked' : ''}><i></i>Lock center frequency</label></div>`;
+}
+
+function readReceiverForm(prev) {
+  const { g, read } = readFields($('editBody'));
+  const center = read('center_mhz').trim();
+  return {
+    ...(prev || {}),
+    label: read('label').trim(),
+    serial: read('serial').trim(),
+    profile: read('profile') || 'rtlsdr',
+    role: read('role').trim(),
+    center_mhz: center === '' ? 0 : Number(center),
+    gain: Number(read('gain') || 32.8),
+    ppm: Number(read('ppm') || 0),
+    locked: !!(g('locked') && g('locked').checked),
+  };
+}
+
+function systemSummary(s) {
+  const freqs = (s.frequencies_mhz || []).map((f) => Number(f).toFixed(4)).join(', ');
+  return [s.id, s.protocol || 'dmr', s.kind || 'conventional', freqs].filter(Boolean).join(' · ');
+}
+
+function systemForm(s) {
+  s = s || {};
+  return `<div class="g">
+    ${fl('ID', `<input data-f="id" value="${esc(s.id || '')}">`)}
+    ${fl('Name', `<input data-f="name" value="${esc(s.name || '')}">`)}
+    ${fl('Protocol', `<select data-f="protocol"><option value="dmr" ${s.protocol !== 'p25' ? 'selected' : ''}>DMR</option><option value="p25" ${s.protocol === 'p25' ? 'selected' : ''}>P25</option></select>`)}
+    ${fl('Kind', `<select data-f="kind"><option value="conventional" ${s.kind !== 'trunked' ? 'selected' : ''}>Conventional</option><option value="trunked" ${s.kind === 'trunked' ? 'selected' : ''}>Trunked</option></select>`)}
+    ${fl('Frequencies MHz', `<input data-f="freqs" value="${esc((s.frequencies_mhz || []).join(', '))}">`, true)}
+    ${fl('Control MHz', `<input data-f="control" value="${esc((s.control_mhz || []).join(', '))}">`, true)}
+  </div>`;
+}
+
+function readSystemForm() {
+  const { read } = readFields($('editBody'));
+  const split = (s) => (s || '').split(',').map((x) => Number(x.trim())).filter((n) => n > 0);
+  return {
+    id: read('id').trim(),
+    name: read('name').trim(),
+    protocol: read('protocol') || 'dmr',
+    kind: read('kind') || 'conventional',
+    frequencies_mhz: split(read('freqs')),
+    control_mhz: split(read('control')),
+  };
+}
+
+function routeSummary(r) {
+  return ['TG ' + (r.talkgroup || '—'), r.channel_id || 'no channel', r.label || ''].filter(Boolean).join(' · ');
+}
+
+function routeForm(r) {
+  r = r || {};
+  return `<div class="g">
+    ${fl('Talkgroup', `<input data-f="talkgroup" value="${esc(r.talkgroup || '')}">`)}
+    ${fl('Channel ID', `<input data-f="channel_id" value="${esc(r.channel_id || '')}">`)}
+    ${fl('Label', `<input data-f="label" value="${esc(r.label || '')}">`)}
+  </div>`;
+}
+
+function readRouteForm() {
+  const { read } = readFields($('editBody'));
+  return { talkgroup: read('talkgroup').trim(), channel_id: read('channel_id').trim(), label: read('label').trim() };
+}
+
+function serverSummary(s) {
+  const n = (s.feeds || []).length;
+  return [(s.host || 'no host') + ':' + (s.port || 5000), n + ' feed' + (n === 1 ? '' : 's'), s.agency || ''].filter(Boolean).join(' · ');
 }
 
 function feedRow(si, fi, f) {
-  const opts = (cfg.channels||[]).map((c) => `<option value="${esc(c.id)}" ${c.id===f.channel_id?'selected':''}>${esc(c.name||c.id)}</option>`).join('');
-  return `<div class="chn" data-fi="${fi}" style="background:var(--field)"><div class="g">
-    <div><label class="l">Channel</label><select data-ff="channel_id">${opts}</select></div>
-    <div><label class="l">LMR username</label><input data-ff="lmr_username" value="${esc(f.lmr_username||'')}"></div>
-    <div><label class="l">LMR password</label><input data-ff="lmr_password" type="password" placeholder="unchanged if blank"></div>
-    <div><label class="l">Zello inject user</label><input data-ff="zello_username" value="${esc(f.zello_username||'')}"></div>
-    <div><label class="l">Zello password</label><input data-ff="zello_password" type="password" placeholder="unchanged if blank"></div>
-    <div><label class="l">Zello mesh ch</label><input data-ff="zello_mesh_channel" type="number" value="${f.zello_mesh_channel||''}" placeholder="150-199"></div>
+  f = f || {};
+  const opts = (cfg.channels || []).map((c) =>
+    `<option value="${esc(c.id)}" ${c.id === f.channel_id ? 'selected' : ''}>${esc(c.name || c.id)}</option>`
+  ).join('');
+  return `<div class="chn" data-fi="${fi}"><div class="g">
+    ${fl('Channel', `<select data-ff="channel_id">${opts}</select>`)}
+    ${fl('LMR username', `<input data-ff="lmr_username" value="${esc(f.lmr_username || '')}">`)}
+    ${fl('LMR password', `<input data-ff="lmr_password" type="password" placeholder="unchanged if blank">`)}
+    ${fl('Zello user', `<input data-ff="zello_username" value="${esc(f.zello_username || '')}">`)}
+    ${fl('Zello password', `<input data-ff="zello_password" type="password" placeholder="unchanged if blank">`)}
+    ${fl('Zello mesh ch', `<input data-ff="zello_mesh_channel" type="number" value="${f.zello_mesh_channel || ''}" placeholder="150-199">`)}
   </div></div>`;
 }
 
-function systemEditor(s, i) {
-  return `<div class="chn" data-syi="${i}"><div class="g">
-    <div><label class="l">ID</label><input data-yf="id" value="${esc(s.id||'')}"></div>
-    <div><label class="l">Name</label><input data-yf="name" value="${esc(s.name||'')}"></div>
-    <div><label class="l">Protocol</label><select data-yf="protocol"><option value="dmr" ${s.protocol!=='p25'?'selected':''}>DMR</option><option value="p25" ${s.protocol==='p25'?'selected':''}>P25</option></select></div>
-    <div><label class="l">Kind</label><select data-yf="kind"><option value="conventional" ${s.kind==='conventional'?'selected':''}>Conventional</option><option value="trunked" ${s.kind==='trunked'?'selected':''}>Trunked</option></select></div>
-    <div class="full"><label class="l">Frequencies MHz (comma)</label><input data-yf="freqs" value="${esc((s.frequencies_mhz||[]).join(', '))}"></div>
-    <div class="full"><label class="l">Control MHz (trunked)</label><input data-yf="control" value="${esc((s.control_mhz||[]).join(', '))}"></div>
-  </div><div class="row"><button type="button" class="s" data-rm-sys="${i}">Remove</button></div></div>`;
+function serverForm(s) {
+  s = s || {};
+  const feeds = (s.feeds || []).map((f, j) => feedRow(0, j, f)).join('');
+  return `<div class="g">
+    ${fl('ID', `<input data-f="id" value="${esc(s.id || '')}" placeholder="primary">`)}
+    ${fl('Host', `<input data-f="host" value="${esc(s.host || '')}" placeholder="meshrelay.example.com">`)}
+    ${fl('UDP port', `<input data-f="port" type="number" value="${s.port || 5000}">`)}
+    ${fl('Agency ID', `<input data-f="agency" value="${esc(s.agency || '')}">`)}
+  </div><h3>Feeds</h3>${feeds || '<p class="hint">No feeds yet.</p>'}
+  <div class="row"><button type="button" class="s" id="draftAddFeed">Add feed</button></div>`;
 }
 
-function routeEditor(r, i) {
-  return `<div class="chn" data-ri="${i}"><div class="g">
-    <div><label class="l">Talkgroup</label><input data-rf="talkgroup" value="${esc(r.talkgroup||'')}"></div>
-    <div><label class="l">Channel ID</label><input data-rf="channel_id" value="${esc(r.channel_id||'')}"></div>
-    <div><label class="l">Label</label><input data-rf="label" value="${esc(r.label||'')}"></div>
-  </div><div class="row"><button type="button" class="s" data-rm-route="${i}">Remove</button></div></div>`;
+function readServerForm(prev) {
+  const root = $('editBody');
+  const { read } = readFields(root);
+  const feeds = [...root.querySelectorAll('[data-fi]')].map((fr, j) => {
+    const f = (n) => fr.querySelector(`[data-ff="${n}"]`);
+    const fv = (n) => { const el = f(n); return el ? el.value : ''; };
+    const old = (prev && prev.feeds && prev.feeds[j]) || {};
+    return {
+      channel_id: fv('channel_id'),
+      lmr_username: fv('lmr_username'),
+      lmr_password: fv('lmr_password') || old.lmr_password || '',
+      zello_username: fv('zello_username'),
+      zello_password: fv('zello_password') || old.zello_password || '',
+      zello_mesh_channel: Number(fv('zello_mesh_channel') || 0),
+    };
+  });
+  return {
+    ...(prev || {}),
+    id: read('id').trim() || 'primary',
+    host: read('host').trim(),
+    port: Number(read('port') || 5000),
+    agency: read('agency').trim(),
+    enabled: true,
+    feeds,
+  };
+}
+
+function takSummary() {
+  const t = (cfg && cfg.tak) || {};
+  if (!t.enabled) return 'Off';
+  return [t.host || 'no host', t.port || 8089, t.callsign || ''].filter(Boolean).join(' · ');
+}
+
+function takForm() {
+  const t = (cfg && cfg.tak) || {};
+  return `<div class="row"><label class="sw"><input type="checkbox" data-f="enabled" ${t.enabled ? 'checked' : ''}><i></i>Enable TAK GPS</label></div>
+    <div class="g">
+    ${fl('Host', `<input data-f="host" value="${esc(t.host || '')}" placeholder="tak.example.org">`)}
+    ${fl('CoT TLS port', `<input data-f="port" type="number" value="${t.port || 8089}">`)}
+    ${fl('Callsign prefix', `<input data-f="callsign" value="${esc(t.callsign || '')}" placeholder="UNIT">`)}
+    ${fl('Allowlist radio IDs', `<input data-f="allowlist" value="${esc((t.allowlist || []).join(', '))}" placeholder="1234567, 7654321">`, true)}
+    </div>`;
+}
+
+function readTakForm() {
+  const { g, read } = readFields($('editBody'));
+  const prev = (cfg && cfg.tak) || {};
+  return {
+    ...prev,
+    enabled: !!(g('enabled') && g('enabled').checked),
+    host: read('host').trim(),
+    port: Number(read('port') || 8089),
+    callsign: read('callsign').trim(),
+    allowlist: read('allowlist').split(',').map((s) => s.trim()).filter(Boolean),
+  };
+}
+
+function settingsSummary() {
+  return [
+    cfg.ui_title || 'Mesh Relay Feeder',
+    cfg.status_listen || '0.0.0.0:8820',
+    (cfg.opus_hz || 16000) + ' Hz',
+  ].join(' · ');
+}
+
+function settingsForm() {
+  const opus = String(cfg.opus_hz || 16000);
+  return `<div class="g">
+    ${fl('Name', `<input data-f="ui_title" maxlength="80" value="${esc(cfg.ui_title || '')}" placeholder="Mesh Relay Feeder">`, true)}
+    ${fl('Listen address', `<input data-f="status_listen" value="${esc(cfg.status_listen || '0.0.0.0:8820')}">`)}
+    ${fl('Opus Hz', `<select data-f="opus_hz"><option ${opus === '16000' ? 'selected' : ''}>16000</option><option ${opus === '32000' ? 'selected' : ''}>32000</option></select>`)}
+    ${fl('Pre-roll ms', `<input data-f="preroll_ms" type="number" value="${cfg.preroll_ms || 400}">`)}
+    ${fl('Hang ms', `<input data-f="hang_ms" type="number" value="${cfg.hang_ms || 800}">`)}
+  </div>`;
+}
+
+function readSettingsForm() {
+  const { read } = readFields($('editBody'));
+  cfg.ui_title = read('ui_title');
+  cfg.status_listen = read('status_listen') || '0.0.0.0:8820';
+  cfg.opus_hz = Number(read('opus_hz') || 16000);
+  cfg.preroll_ms = Number(read('preroll_ms') || 400);
+  cfg.hang_ms = Number(read('hang_ms') || 800);
+}
+
+function showEditError(msg) {
+  const el = $('editError');
+  if (!el) return;
+  el.textContent = msg || '';
+  el.classList.toggle('hide', !msg);
+}
+
+function openEdit(kind, index, isNew, draft) {
+  editMeta = { kind, index, isNew: !!isNew, draft: draft || null };
+  let title = 'Edit';
+  let html = '';
+  let removable = !isNew;
+  if (kind === 'channel') {
+    const c = isNew ? { enabled: true, tone_type: 'none', mode: 'NFM', priority: 50 } : (cfg.channels || [])[index];
+    editMeta.draft = c;
+    title = isNew ? 'Add channel' : (c.name || 'Channel');
+    html = channelForm(c);
+  } else if (kind === 'receiver' || kind === 'usb') {
+    const r = draft || (isNew ? { profile: 'rtlsdr', gain: 32.8, ppm: 0 } : (cfg.receivers || [])[index]);
+    editMeta.draft = r;
+    editMeta.kind = 'receiver';
+    editMeta.isNew = isNew || kind === 'usb';
+    title = editMeta.isNew ? 'Add receiver' : (r.label || 'Receiver');
+    html = receiverForm(r);
+    removable = !editMeta.isNew;
+  } else if (kind === 'system') {
+    const s = isNew ? { protocol: 'dmr', kind: 'conventional' } : (cfg.systems || [])[index];
+    editMeta.draft = s;
+    title = isNew ? 'Add system' : (s.name || s.id || 'System');
+    html = systemForm(s);
+  } else if (kind === 'route') {
+    const r = isNew ? {} : ((cfg.digital && cfg.digital.routes) || [])[index];
+    editMeta.draft = r;
+    title = isNew ? 'Add route' : ('TG ' + (r.talkgroup || ''));
+    html = routeForm(r);
+  } else if (kind === 'server') {
+    const s = isNew ? { id: 'primary', port: 5000, feeds: [] } : (cfg.servers || [])[index];
+    editMeta.draft = JSON.parse(JSON.stringify(s));
+    title = isNew ? 'Add server' : (s.id || 'Server');
+    html = serverForm(editMeta.draft);
+  } else if (kind === 'tak') {
+    title = 'TAK Server';
+    html = takForm();
+    removable = false;
+  } else if (kind === 'settings') {
+    title = 'System';
+    html = settingsForm();
+    removable = false;
+  }
+  $('editTitle').textContent = title;
+  $('editBody').innerHTML = html;
+  showEditError('');
+  $('editRemove').classList.toggle('hide', !removable);
+  $('editModal').classList.remove('hide');
+  if (editMeta.kind === 'channel') paintChannelCard($('editBody'));
+}
+
+function closeEdit() {
+  editMeta = null;
+  $('editModal').classList.add('hide');
+  $('editBody').innerHTML = '';
+}
+
+function saveEdit() {
+  if (!editMeta) return;
+  try {
+    const { kind, index, isNew, draft } = editMeta;
+    if (kind === 'channel') {
+      const ch = readChannelForm(draft);
+      const mhz = Number(ch.frequency_mhz);
+      if (!Number.isFinite(mhz) || mhz <= 0) throw new Error('Enter a frequency in MHz.');
+      ch.frequency_mhz = mhz;
+      cfg.channels = cfg.channels || [];
+      if (isNew) cfg.channels.push(ch);
+      else cfg.channels[index] = ch;
+    } else if (kind === 'receiver') {
+      const r = readReceiverForm(draft);
+      if (!r.serial) throw new Error('A receiver needs its USB serial.');
+      if (!r.label) r.label = r.serial;
+      cfg.receivers = cfg.receivers || [];
+      const dup = cfg.receivers.findIndex((x, n) => x.serial === r.serial && (isNew || n !== index));
+      if (dup >= 0) throw new Error('That serial is already configured.');
+      if (isNew) cfg.receivers.push(r);
+      else cfg.receivers[index] = r;
+    } else if (kind === 'system') {
+      const s = readSystemForm();
+      if (!s.id) throw new Error('A system needs an ID.');
+      cfg.systems = cfg.systems || [];
+      if (isNew) cfg.systems.push(s);
+      else cfg.systems[index] = s;
+    } else if (kind === 'route') {
+      const r = readRouteForm();
+      if (!r.talkgroup || !r.channel_id) throw new Error('A route needs a talkgroup and a channel ID.');
+      cfg.digital = cfg.digital || { enabled: true, routes: [] };
+      cfg.digital.routes = cfg.digital.routes || [];
+      if (isNew) cfg.digital.routes.push(r);
+      else cfg.digital.routes[index] = r;
+    } else if (kind === 'server') {
+      const s = readServerForm(draft);
+      if (!s.host) throw new Error('A server needs a host.');
+      cfg.servers = cfg.servers || [];
+      if (isNew) cfg.servers.push(s);
+      else cfg.servers[index] = s;
+    } else if (kind === 'tak') {
+      cfg.tak = readTakForm();
+    } else if (kind === 'settings') {
+      readSettingsForm();
+    }
+    closeEdit();
+    renderSetup();
+    setDirty(true);
+  } catch (e) {
+    showEditError(e && e.message ? e.message : 'Check the fields');
+  }
+}
+
+function removeEdit() {
+  if (!editMeta || editMeta.isNew) {
+    closeEdit();
+    return;
+  }
+  const { kind, index } = editMeta;
+  if (kind === 'channel') cfg.channels.splice(index, 1);
+  else if (kind === 'receiver') cfg.receivers.splice(index, 1);
+  else if (kind === 'system') cfg.systems.splice(index, 1);
+  else if (kind === 'route') cfg.digital.routes.splice(index, 1);
+  else if (kind === 'server') cfg.servers.splice(index, 1);
+  closeEdit();
+  renderSetup();
+  setDirty(true);
+}
+
+function renderReceiverCards() {
+  const el = $('rxInventory');
+  if (!el) return;
+  const configured = (cfg && cfg.receivers) || [];
+  const usb = (lastStatus && lastStatus.usb) || [];
+  const attached = new Set(usb.map((u) => String(u.serial || '').trim()).filter(Boolean));
+  const html = [];
+  configured.forEach((r, i) => {
+    const present = attached.has(String(r.serial || '').trim());
+    html.push(summaryCard(r.label || r.serial || 'Receiver', receiverSummary(r, present), 'receiver', i));
+  });
+  usb.forEach((u) => {
+    const ser = String(u.serial || '').trim();
+    if (!ser || configured.some((r) => String(r.serial || '').trim() === ser)) return;
+    html.push(`<div class="setup-card"><div><b>${esc(u.name || 'USB stick')}</b><em>${esc(ser)} · not named yet</em></div>` +
+      `<button type="button" class="s" data-edit="usb" data-serial="${esc(ser)}" data-profile="${esc(u.profile || 'rtlsdr')}">Edit</button></div>`);
+  });
+  el.innerHTML = html.join('') || '<p class="hint">Plug in a stick or add a receiver.</p>';
+  if ($('s_rx')) $('s_rx').textContent = configured.length + ' configured';
 }
 
 function renderSetup() {
   if (!cfg) return;
-  suppressDirty = true;
-  $('chEditors').innerHTML = (cfg.channels||[]).map(channelEditor).join('');
-  $('s_ch').textContent = (cfg.channels||[]).length + ' channels';
-  $('srvEditors').innerHTML = (cfg.servers||[]).map(serverEditor).join('');
-  $('s_srv').textContent = (cfg.servers||[]).length + ' servers';
-  $('sysEditors').innerHTML = (cfg.systems||[]).map(systemEditor).join('');
-  $('s_sysdig').textContent = (cfg.systems||[]).length + ' systems';
-  $('digRoutes').innerHTML = ((cfg.digital&&cfg.digital.routes)||[]).map(routeEditor).join('');
-  $('tak_en').checked = !!(cfg.tak && cfg.tak.enabled);
-  $('tak_host').value = (cfg.tak && cfg.tak.host) || '';
-  $('tak_port').value = (cfg.tak && cfg.tak.port) || 8089;
-  $('tak_cs').value = (cfg.tak && cfg.tak.callsign) || '';
-  $('tak_allow').value = ((cfg.tak && cfg.tak.allowlist) || []).join(',');
-  $('listen').value = cfg.status_listen || '0.0.0.0:8820';
-  $('opus_hz').value = String(cfg.opus_hz || 16000);
-  $('preroll').value = cfg.preroll_ms || 400;
-  $('hang').value = cfg.hang_ms || 800;
-  $('ui_title').value = cfg.ui_title || '';
-  suppressDirty = false;
-  markFieldBaseline();
+  const ordered = (cfg.channels || []).map((c, i) => ({ c, i })).sort((a, b) => byPriority(a.c, b.c));
+  $('chEditors').innerHTML = ordered.map(({ c, i }) => channelCard(c, i)).join('')
+    || '<p class="hint">No channels yet.</p>';
+  bindChannelDrag($('chEditors'));
+  $('s_ch').textContent = (cfg.channels || []).length + ' channels';
+  renderReceiverCards();
+  $('sysEditors').innerHTML = (cfg.systems || []).map((s, i) => summaryCard(s.name || s.id, systemSummary(s), 'system', i)).join('')
+    || '<p class="hint">No digital systems yet.</p>';
+  $('s_sysdig').textContent = (cfg.systems || []).length + ' systems';
+  $('srvEditors').innerHTML = (cfg.servers || []).map((s, i) => summaryCard(s.id || s.host || 'Server', serverSummary(s), 'server', i)).join('')
+    || '<p class="hint">No servers yet.</p>';
+  $('s_srv').textContent = (cfg.servers || []).length + ' servers';
+  const routes = (cfg.digital && cfg.digital.routes) || [];
+  $('digRoutes').innerHTML = routes.map((r, i) => summaryCard(r.label || ('TG ' + (r.talkgroup || '')), routeSummary(r), 'route', i)).join('')
+    || '<p class="hint">No routes yet.</p>';
+  $('takCard').innerHTML = summaryCard(cfg.tak && cfg.tak.enabled ? 'TAK on' : 'TAK off', takSummary(), 'tak', 0);
+  $('sysCard').innerHTML = summaryCard('Feeder', settingsSummary(), 'settings', 0);
+}
+
+function normalizeChannel(ch) {
+  const name = String((ch && ch.name) || '').trim() || 'Channel';
+  let id = String((ch && ch.id) || '').trim();
+  if (!id) id = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || ('ch_' + Date.now());
+  const mhz = Number(ch.frequency_mhz);
+  if (!Number.isFinite(mhz) || mhz <= 0) {
+    throw new Error('Channel "' + name + '" needs a frequency in MHz');
+  }
+  const tone = Number(ch.tone_hz);
+  return {
+    ...ch,
+    id,
+    name,
+    frequency_mhz: mhz,
+    tone_hz: Number.isFinite(tone) ? tone : 0,
+    tone_type: ch.tone_type || 'none',
+    mode: ch.mode || 'NFM',
+    stick_serial: ch.stick_serial || '',
+    priority: Number(ch.priority || 50),
+    enabled: ch.enabled !== false,
+    digital: !!ch.digital,
+  };
 }
 
 function collectConfig() {
-  const channels = [...document.querySelectorAll('#chEditors .chn')].map((card) => {
-    const g = (n) => card.querySelector(`[data-f="${n}"]`);
-    const read = (n) => { const el = g(n); return el ? el.value : ''; };
-    const idEl = g('id');
-    let id = (idEl && idEl.value.trim()) || '';
-    const name = read('name').trim() || 'Channel';
-    if (!id) id = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || ('ch_' + Date.now());
-    const prev = (cfg.channels || []).find((c) => c.id === id) || {};
-    return {
-      ...prev,
-      id, name,
-      frequency_mhz: read('frequency_mhz').trim() === '' ? NaN : Number(read('frequency_mhz')),
-      tone_type: read('tone_type') || 'none',
-      tone_hz: read('tone_hz').trim() === '' ? 0 : Number(read('tone_hz')),
-      dcs_code: read('dcs_code'),
-      talkgroup: read('talkgroup'),
-      system_id: read('system_id'),
-      priority: Number(read('priority') || 50),
-      enabled: !!(g('enabled') && g('enabled').checked),
-      digital: !!(g('digital') && g('digital').checked),
-      mode: read('mode') || 'NFM',
-    };
-  });
-  const servers = [...document.querySelectorAll('#srvEditors .chn[data-si]')].map((card) => {
-    const g = (n) => card.querySelector(`[data-sf="${n}"]`);
-    const feeds = [...card.querySelectorAll('[data-fi]')].map((fr) => {
-      const f = (n) => fr.querySelector(`[data-ff="${n}"]`);
-      const fv = (n) => { const el = f(n); return el ? el.value : ''; };
-      return {
-        channel_id: fv('channel_id'),
-        lmr_username: fv('lmr_username'),
-        lmr_password: fv('lmr_password'),
-        zello_username: fv('zello_username'),
-        zello_password: fv('zello_password'),
-        zello_mesh_channel: Number(fv('zello_mesh_channel') || 0),
-      };
-    });
-    const id = (g('id') && g('id').value) || 'primary';
-    const prev = (cfg.servers || []).find((s) => s.id === id) || {};
-    return {
-      ...prev,
-      id,
-      host: g('host') ? g('host').value : '',
-      port: Number((g('port') && g('port').value) || 5000),
-      agency: g('agency') ? g('agency').value : '',
-      enabled: true,
-      feeds,
-    };
-  });
-  const systems = [...document.querySelectorAll('#sysEditors .chn')].map((card) => {
-    const g = (n) => card.querySelector(`[data-yf="${n}"]`);
-    const split = (s) => (s || '').split(',').map((x) => Number(x.trim())).filter((n) => n > 0);
-    return {
-      id: g('id').value,
-      name: g('name').value,
-      protocol: g('protocol').value,
-      kind: g('kind').value,
-      frequencies_mhz: split(g('freqs').value),
-      control_mhz: split(g('control').value),
-    };
-  });
-  const routes = [...document.querySelectorAll('#digRoutes .chn')].map((card) => {
-    const g = (n) => card.querySelector(`[data-rf="${n}"]`);
-    return { talkgroup: g('talkgroup').value, channel_id: g('channel_id').value, label: g('label').value };
-  });
-  // Reject empty / invalid MHz so blank fields are not stored as 0.
-  for (const ch of channels) {
-    const mhz = Number(ch.frequency_mhz);
-    if (!Number.isFinite(mhz) || mhz <= 0) {
-      throw new Error('Channel "' + (ch.name || ch.id || '?') + '" needs a frequency in MHz');
-    }
-    ch.frequency_mhz = mhz;
-    if (ch.tone_hz != null && ch.tone_hz !== '') {
-      const th = Number(ch.tone_hz);
-      ch.tone_hz = Number.isFinite(th) ? th : 0;
-    }
-  }
+  const channels = (cfg.channels || []).map(normalizeChannel);
+  const tak = cfg.tak || {};
   return {
     ...cfg,
-    ui_title: $('ui_title').value,
-    status_listen: $('listen').value,
+    ui_title: cfg.ui_title || '',
+    status_listen: cfg.status_listen || '0.0.0.0:8820',
     console_password: '',
-    opus_hz: Number($('opus_hz').value || 16000),
-    preroll_ms: Number($('preroll').value || 400),
-    hang_ms: Number($('hang').value || 800),
-    channels, servers, systems,
-    digital: { enabled: true, routes },
+    opus_hz: Number(cfg.opus_hz || 16000),
+    preroll_ms: Number(cfg.preroll_ms || 400),
+    hang_ms: Number(cfg.hang_ms || 800),
+    channels,
+    servers: cfg.servers || [],
+    systems: cfg.systems || [],
+    receivers: cfg.receivers || [],
+    digital: {
+      enabled: !(cfg.digital && cfg.digital.enabled === false),
+      routes: (cfg.digital && cfg.digital.routes) || [],
+    },
     tak: {
-      enabled: $('tak_en').checked,
-      host: $('tak_host').value,
-      port: Number($('tak_port').value || 8089),
-      callsign: $('tak_cs').value,
-      allowlist: $('tak_allow').value.split(',').map((s) => s.trim()).filter(Boolean),
+      ...tak,
+      enabled: !!tak.enabled,
+      host: tak.host || '',
+      port: Number(tak.port || 8089),
+      callsign: tak.callsign || '',
+      allowlist: tak.allowlist || [],
     },
   };
 }
 
+
 async function refresh() {
   const st = await api('/api/status');
+  lastStatus = st;
   renderHeader(st);
   const live = !$('viewLive').classList.contains('hide');
   const dash = !$('viewDashboard').classList.contains('hide');
@@ -838,44 +1379,8 @@ async function refresh() {
   const about = !$('viewAbout').classList.contains('hide');
   if (live) renderLive(st);
   if (dash) renderDashboard(st);
-  if (setup) renderReceiversInventory(st);
+  if (setup && $('editModal').classList.contains('hide') && !channelDragging) renderSetup();
   if (about) fillAbout();
-}
-
-function renderReceiversInventory(st) {
-  const el = $('rxInventory');
-  if (!el) return;
-  const configured = (cfg && cfg.receivers) || [];
-  const usb = st.usb || [];
-  const attached = new Set(usb.map((u) => String(u.serial || '').trim()).filter(Boolean));
-  const live = st.receivers || [];
-  if (!configured.length && !live.length && !usb.length) {
-    el.innerHTML = '<span class="hint">No receivers configured. Plug in SDRs or add channels.</span>';
-    return;
-  }
-  const rows = [];
-  configured.forEach((r) => {
-    const ser = String(r.serial || '').trim();
-    const present = ser && attached.has(ser);
-    rows.push(`<div class="rxchip"><b>${esc(r.label || ser || 'receiver')} · <span class="bd ${present ? 'ok' : 'bad'}">${present ? 'attached' : 'missing'}</span></b>` +
-      `<em>serial ${esc(ser || '—')} · ${esc(r.profile || '')}` +
-      (r.center_mhz ? ` · ${Number(r.center_mhz).toFixed(3)} MHz` : '') + `</em></div>`);
-  });
-  usb.forEach((u) => {
-    const ser = String(u.serial || '').trim();
-    if (!ser) return;
-    const known = configured.some((r) => String(r.serial || '').trim() === ser);
-    if (known) return;
-    rows.push(`<div class="rxchip"><b>${esc(u.name || 'USB')} · <span class="bd ok">extra</span></b>` +
-      `<em>serial ${esc(ser)} · not in config</em></div>`);
-  });
-  live.forEach((r) => {
-    if (configured.some((c) => String(c.serial || '') === String(r.serial || ''))) return;
-    rows.push(`<div class="rxchip"><b>${esc(r.label || r.id)} · <span class="bd">${esc(r.status)}</span></b>` +
-      `<em>${esc(r.serial || '')} · live ${Number(r.live_msps || 0).toFixed(2)} / ${Number(r.rate_msps || 0).toFixed(2)} Msps` +
-      (r.loss_pct ? ` · loss ${Number(r.loss_pct).toFixed(1)}%` : '') + `</em></div>`);
-  });
-  el.innerHTML = rows.join('') || '<span class="hint">No receiver rows.</span>';
 }
 
 async function loadConfig() {
@@ -890,62 +1395,30 @@ function wire() {
     const hash = (location.hash || '').replace(/^#/, '').toLowerCase();
     if (hash === 'about' || hash === 'setup' || hash === 'live' || hash === 'dashboard') setView(hash);
   });
-  document.querySelectorAll('.cl > h2').forEach((h) => h.addEventListener('click', () => h.parentElement.classList.toggle('open')));
-  $('expandAll').onclick = () => document.querySelectorAll('.cl').forEach((c) => c.classList.add('open'));
-  $('collapseAll').onclick = () => document.querySelectorAll('.cl').forEach((c) => c.classList.remove('open'));
-  $('viewSetup').addEventListener('input', (e) => {
-    if (suppressDirty) return;
-    const el = e.target;
-    if (!el || !el.matches || !el.matches('input, select, textarea') || isToggleField(el)) return;
-    paintField(el);
+  $('editModal').addEventListener('input', () => {
+    if (editMeta && editMeta.kind === 'channel') paintChannelCard($('editBody'));
   });
-  $('viewSetup').addEventListener('focusout', (e) => {
-    if (suppressDirty) return;
-    const el = e.target;
-    if (!el || !el.classList || isToggleField(el)) return;
-    if (el.classList.contains('field-dirty')) queueSave(el);
+  $('editModal').addEventListener('change', () => {
+    if (editMeta && editMeta.kind === 'channel') paintChannelCard($('editBody'));
   });
-  $('viewSetup').addEventListener('change', (e) => {
-    if (suppressDirty) return;
-    const el = e.target;
-    if (!isToggleField(el)) return;
-    paintField(el);
-    if (el.classList.contains('field-dirty')) queueSave(el);
+  $('editModal').addEventListener('click', (e) => {
+    if (e.target.id === 'editModal') closeEdit();
+    if (e.target.id === 'draftAddFeed' && editMeta && editMeta.kind === 'server') {
+      const current = readServerForm(editMeta.draft);
+      current.feeds = current.feeds || [];
+      current.feeds.push({ channel_id: (cfg.channels[0] && cfg.channels[0].id) || '' });
+      editMeta.draft = current;
+      $('editBody').innerHTML = serverForm(current);
+    }
   });
-  $('addChannel').onclick = () => { cfg.channels = cfg.channels || []; cfg.channels.push({ enabled: true, tone_type: 'none', mode: 'NFM', priority: 50 }); renderSetup(); queueSave(); };
-  const mergePreset = (list) => {
-    cfg.channels = cfg.channels || [];
-    const have = new Set(cfg.channels.map((c) => c.id));
-    let added = false;
-    list.forEach((c) => { if (!have.has(c.id)) { cfg.channels.push(c); added = true; } });
-    renderSetup();
-    if (added) queueSave();
-  };
-  $('addVhfMutual').onclick = () => mergePreset([
-    { id:'vcall10', name:'VCALL10', frequency_mhz:155.7525, tone_type:'none', enabled:true, mode:'NFM', priority:40 },
-    { id:'vtac11', name:'VTAC11', frequency_mhz:151.1375, tone_type:'none', enabled:true, mode:'NFM', priority:41 },
-    { id:'vtac12', name:'VTAC12', frequency_mhz:154.4525, tone_type:'none', enabled:true, mode:'NFM', priority:42 },
-    { id:'vtac13', name:'VTAC13', frequency_mhz:158.7375, tone_type:'none', enabled:true, mode:'NFM', priority:43 },
-    { id:'vtac14', name:'VTAC14', frequency_mhz:159.4725, tone_type:'none', enabled:true, mode:'NFM', priority:44 },
-  ]);
-  $('addUhfMutual').onclick = () => mergePreset([
-    { id:'ucall40', name:'UCALL40', frequency_mhz:453.2125, tone_type:'none', enabled:true, mode:'NFM', priority:50 },
-    { id:'utac41', name:'UTAC41', frequency_mhz:453.4625, tone_type:'none', enabled:true, mode:'NFM', priority:51 },
-    { id:'utac42', name:'UTAC42', frequency_mhz:453.7125, tone_type:'none', enabled:true, mode:'NFM', priority:52 },
-    { id:'utac43', name:'UTAC43', frequency_mhz:453.8625, tone_type:'none', enabled:true, mode:'NFM', priority:53 },
-  ]);
-  // FAA/AirNav: KTRI tower/ground/approach + 0A9 CTAF/AWOS. TRI pins spread ~150–200 m so map icons do not stack.
-  $('addAirband').onclick = () => mergePreset([
-    { id:'tn_tri_atis', name:'TRI ATIS', frequency_mhz:118.25, tone_type:'none', enabled:true, mode:'AM', priority:20, lat:36.475209, lon:-82.409200, address:'Tri-Cities Airport (KTRI) ATIS' },
-    { id:'tn_tri_tower', name:'TRI Tower', frequency_mhz:119.5, tone_type:'none', enabled:true, mode:'AM', priority:21, lat:36.475209, lon:-82.407415, address:'Tri-Cities Airport (KTRI) Tower' },
-    { id:'tn_tri_ground', name:'TRI Ground', frequency_mhz:121.7, tone_type:'none', enabled:true, mode:'AM', priority:22, lat:36.473700, lon:-82.407415, address:'Tri-Cities Airport (KTRI) Ground' },
-    { id:'tn_tri_approach', name:'TRI Approach', frequency_mhz:134.425, tone_type:'none', enabled:true, mode:'AM', priority:23, lat:36.476700, lon:-82.405700, address:'Tri-Cities Airport (KTRI) Approach 047-227' },
-    { id:'tn_0a9_ctaf', name:'0A9 CTAF', frequency_mhz:123.0, tone_type:'none', enabled:true, mode:'AM', priority:24, lat:36.371558, lon:-82.172724, address:'William B Greene Jr Regional (0A9) CTAF/UNICOM' },
-    { id:'tn_0a9_awos', name:'0A9 AWOS', frequency_mhz:135.675, tone_type:'none', enabled:true, mode:'AM', priority:25, lat:36.372800, lon:-82.171200, address:'William B Greene Jr Regional (0A9) AWOS-3PT' },
-  ]);
-  $('addServer').onclick = () => { cfg.servers = cfg.servers || []; cfg.servers.push({ id: 'primary', port: 5000, feeds: [] }); renderSetup(); queueSave(); };
-  $('addSystem').onclick = () => { cfg.systems = cfg.systems || []; cfg.systems.push({ protocol: 'dmr', kind: 'conventional' }); renderSetup(); queueSave(); };
-  $('addDigRoute').onclick = () => { cfg.digital = cfg.digital || { routes: [] }; cfg.digital.routes = cfg.digital.routes || []; cfg.digital.routes.push({}); renderSetup(); queueSave(); };
+  $('editSave').onclick = () => saveEdit();
+  $('editCancel').onclick = () => closeEdit();
+  $('editRemove').onclick = () => removeEdit();
+  $('addChannel').onclick = () => openEdit('channel', -1, true);
+  $('addReceiver').onclick = () => openEdit('receiver', -1, true);
+  $('addServer').onclick = () => openEdit('server', -1, true);
+  $('addSystem').onclick = () => openEdit('system', -1, true);
+  $('addDigRoute').onclick = () => openEdit('route', -1, true);
   $('confirmNo').onclick = () => closeConfirm();
   $('confirmYes').onclick = () => {
     const action = confirmAction;
@@ -954,26 +1427,19 @@ function wire() {
   };
   $('confirmModal').addEventListener('click', (e) => { if (e.target.id === 'confirmModal') closeConfirm(); });
   document.body.addEventListener('click', (e) => {
-    const t = e.target;
-    if (t.dataset.rmCh != null) {
-      const i = Number(t.dataset.rmCh);
-      const ch = (cfg.channels || [])[i];
-      const name = (ch && (ch.name || ch.id)) || 'this channel';
-      askConfirm('Remove channel?', `Remove ${name}?`, () => {
-        cfg.channels.splice(i, 1);
-        renderSetup();
-        queueSave();
+    const t = e.target.closest ? e.target.closest('[data-edit]') : null;
+    if (!t || !t.dataset.edit) return;
+    const kind = t.dataset.edit;
+    if (kind === 'usb') {
+      openEdit('usb', -1, true, {
+        serial: t.dataset.serial || '',
+        profile: t.dataset.profile || 'rtlsdr',
+        gain: 32.8,
+        ppm: 0,
+        label: '',
       });
-    }
-    if (t.dataset.rmSrv != null) { cfg.servers.splice(Number(t.dataset.rmSrv), 1); renderSetup(); queueSave(); }
-    if (t.dataset.rmSys != null) { cfg.systems.splice(Number(t.dataset.rmSys), 1); renderSetup(); queueSave(); }
-    if (t.dataset.rmRoute != null) { cfg.digital.routes.splice(Number(t.dataset.rmRoute), 1); renderSetup(); queueSave(); }
-    if (t.dataset.addFeed != null) {
-      const i = Number(t.dataset.addFeed);
-      cfg.servers[i].feeds = cfg.servers[i].feeds || [];
-      cfg.servers[i].feeds.push({ channel_id: (cfg.channels[0] && cfg.channels[0].id) || '' });
-      renderSetup();
-      queueSave();
+    } else {
+      openEdit(kind, Number(t.dataset.i), false);
     }
   });
   $('saveCfg').onclick = () => queueSave($('saveCfg'));
