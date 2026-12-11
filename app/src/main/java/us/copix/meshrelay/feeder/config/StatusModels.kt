@@ -172,6 +172,16 @@ data class SystemStatus(
     @SerialName("tick_budget_us") val tickBudgetUs: Long = 60_000,
     @SerialName("tick_used_us") val tickUsedUs: Long = 0,
     @SerialName("tick_used_pct") val tickUsedPct: Double = 0.0,
+    @SerialName("app_log") val appLog: List<AppLogLine> = emptyList(),
+)
+
+@Serializable
+data class AppLogLine(
+    val at: Long = 0,
+    val level: String = "",
+    val source: String = "",
+    val message: String = "",
+    val hint: String = "",
 )
 
 /** Live audio decision trail for #live and GET /api/audio. */

@@ -33,6 +33,7 @@ class RtlSdrTuner(
     @Volatile private var status = "rtl-pending"
     @Volatile private var liveMsps = 0.0
     private var reader: Reader? = null
+    private val activeRequests = java.util.concurrent.CopyOnWriteArrayList<UsbRequest>()
     private val shadow = ByteArray(REG_COUNT)
     private var i2cAddr = I2C_R820T
     private var probeNote = ""
@@ -105,13 +106,25 @@ class RtlSdrTuner(
     }
 
     override fun close() {
-        stopReader()
+        val stopped = stopReader()
         streaming = false
+        if (!stopped) {
+            us.copix.meshrelay.feeder.FeederLog.record(
+                "error",
+                "rtl-$id",
+                "USB reader did not stop before close",
+                "Leave this stick plugged in and restart the app. Unplugging it while the prompt is open crashes the USB host.",
+            )
+            return
+        }
         try {
             if (device.interfaceCount > 0) connection.releaseInterface(device.getInterface(0))
         } catch (_: Exception) {
         }
-        connection.close()
+        try {
+            connection.close()
+        } catch (_: Exception) {
+        }
         status = "rtl-closed"
     }
 
@@ -378,14 +391,21 @@ class RtlSdrTuner(
         reader = Reader(ep).also { it.start() }
     }
 
-    private fun stopReader() {
-        val r = reader ?: return
+    private fun stopReader(): Boolean {
+        val r = reader ?: return true
         reader = null
         r.running = false
+        activeRequests.forEach { req ->
+            try {
+                req.cancel()
+            } catch (_: Exception) {
+            }
+        }
         try {
-            r.join(1000)
+            r.join(2000)
         } catch (_: InterruptedException) {
         }
+        return !r.isAlive
     }
 
     private inner class Reader(private val ep: UsbEndpoint) : Thread("rtl-$id") {
@@ -406,7 +426,10 @@ class RtlSdrTuner(
                     }
                     val buf = ByteBuffer.allocateDirect(CHUNK_BYTES)
                     req.clientData = buf
-                    if (req.queue(buf)) requests += req else req.close()
+                    if (req.queue(buf)) {
+                        requests += req
+                        activeRequests += req
+                    } else req.close()
                 }
                 if (requests.isEmpty()) {
                     status = "rtl-usb-queue-failed"
@@ -442,29 +465,22 @@ class RtlSdrTuner(
                         windowBytes = 0
                     }
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                val hint = us.copix.meshrelay.feeder.FeederLog.hintFor(e)
+                status = hint
+                us.copix.meshrelay.feeder.FeederLog.record("error", "rtl-$id", e.toString(), hint)
                 Log.e(TAG, "rtl reader stopped", e)
             } finally {
-                requests.forEach {
+                requests.forEach { req ->
                     try {
-                        it.cancel()
+                        req.cancel()
                     } catch (_: Exception) {
                     }
-                }
-                var pending = requests.size
-                while (pending > 0) {
-                    val r = try {
-                        connection.requestWait(100)
-                    } catch (_: Exception) {
-                        null
-                    } ?: break
-                    if (r in requests) pending--
-                }
-                requests.forEach {
                     try {
-                        it.close()
+                        req.close()
                     } catch (_: Exception) {
                     }
+                    activeRequests.remove(req)
                 }
                 liveMsps = 0.0
             }

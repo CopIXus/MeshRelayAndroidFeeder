@@ -19,6 +19,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import us.copix.meshrelay.feeder.BuildConfig
+import kotlinx.coroutines.sync.Mutex
+import us.copix.meshrelay.feeder.FeederLog
 import us.copix.meshrelay.feeder.audio.ChannelCapture
 import us.copix.meshrelay.feeder.audio.MdcDecoder
 import us.copix.meshrelay.feeder.audio.MultiChannelNfm
@@ -91,6 +93,8 @@ class FeederEngine(private val context: Context) {
     private val tickUsedUs = AtomicLong(0)
     private val dropSnapshots = ConcurrentHashMap<String, Pair<Long, Long>>()
     private var usbReceiver: android.content.BroadcastReceiver? = null
+    private val rebuildMutex = Mutex()
+    @Volatile private var rebuildPendingReason: String? = null
     private var lastCpuSampleAt = 0L
     private var lastCpuProc = 0L
     private var lastCpuTotal = 0L
@@ -571,6 +575,9 @@ class FeederEngine(private val context: Context) {
             tickBudgetUs = TICK_BUDGET_US,
             tickUsedUs = usedUs,
             tickUsedPct = Math.round(tickPct * 10) / 10.0,
+            appLog = FeederLog.lines().map {
+                us.copix.meshrelay.feeder.config.AppLogLine(it.at, it.level, it.source, it.message, it.hint)
+            },
         )
     }
 
@@ -675,6 +682,28 @@ class FeederEngine(private val context: Context) {
     }
 
     private suspend fun rebuild(reason: String) {
+        if (!rebuildMutex.tryLock()) {
+            rebuildPendingReason = reason
+            return
+        }
+        var why: String? = reason
+        try {
+            while (why != null) {
+                rebuildPendingReason = null
+                try {
+                    rebuildOnce(why)
+                } catch (e: Exception) {
+                    Log.e(TAG, "rebuild $why failed", e)
+                    FeederLog.record("error", "usb", "${e.javaClass.simpleName}: ${e.message}", FeederLog.hintFor(e))
+                }
+                why = rebuildPendingReason
+            }
+        } finally {
+            rebuildMutex.unlock()
+        }
+    }
+
+    private suspend fun rebuildOnce(reason: String) {
         // APK updates revoke USB grants; ask again before planning so EEPROM serials
         // (and role=dmr locks) come back as soon as the user taps Allow.
         try {
@@ -737,9 +766,39 @@ class FeederEngine(private val context: Context) {
     private fun openAssignedTuners(cfg: FeederConfig) {
         val usbDevices = usb.devices()
         for (r in assignment.receivers.filter { it.status == "In use" }) {
-            if (tuners.containsKey(r.receiverId)) {
-                tuners[r.receiverId]?.tune(r.centerMhz, cfg.sdr.gain)
-                continue
+            try {
+                openOneTuner(cfg, r, usbDevices)
+            } catch (e: Throwable) {
+                val hint = FeederLog.hintFor(e)
+                FeederLog.record(
+                    "error",
+                    r.label.ifBlank { r.serial },
+                    "${e.javaClass.simpleName}: ${e.message}",
+                    hint,
+                )
+                tuners[r.receiverId] = BlockedTuner(
+                    r.receiverId,
+                    Profiles.of(r.profile),
+                    r.serial,
+                    r.label,
+                    "$hint (${e.javaClass.simpleName}: ${e.message})",
+                )
+            }
+        }
+    }
+
+    private fun openOneTuner(
+        cfg: FeederConfig,
+        r: us.copix.meshrelay.feeder.plan.ReceiverOut,
+        usbDevices: List<android.hardware.usb.UsbDevice>,
+    ) {
+            val existing = tuners[r.receiverId]
+            if (existing != null && existing.fault().isBlank()) {
+                existing.tune(r.centerMhz, cfg.sdr.gain)
+                return
+            }
+            if (existing != null) {
+                tuners.remove(r.receiverId)?.close()
             }
             val match = usbDevices.find {
                 val serial = try {
@@ -755,14 +814,15 @@ class FeederEngine(private val context: Context) {
                     r.receiverId, profile, r.serial, r.label,
                     "No SDR is plugged in. Connect an Airspy with a USB OTG adapter, then tap Allow.",
                 )
-                continue
+                return
             }
             if (!usb.hasPermission(match)) {
                 usb.requestPermission(match)
+                FeederLog.record("error", r.label.ifBlank { r.serial }, "USB permission denied", USB_PERMISSION_FAULT)
                 tuners[r.receiverId] = BlockedTuner(
                     r.receiverId, profile, r.serial, r.label, USB_PERMISSION_FAULT,
                 )
-                continue
+                return
             }
             val conn = usb.openDevice(match)
             if (conn == null) {
@@ -770,7 +830,8 @@ class FeederEngine(private val context: Context) {
                 tuners[r.receiverId] = BlockedTuner(
                     r.receiverId, profile, r.serial, r.label, USB_OPEN_FAULT,
                 )
-                continue
+                FeederLog.record("error", r.label.ifBlank { r.serial }, "openDevice returned null", USB_OPEN_FAULT)
+                return
             }
             val tuner = SdrFactory.create(match, conn, r.receiverId, profile, r.serial, r.label)
             tuner.open()
@@ -779,7 +840,6 @@ class FeederEngine(private val context: Context) {
             }
             tuner.tune(r.centerMhz, cfg.sdr.gain)
             tuners[r.receiverId] = tuner
-        }
     }
 
     private fun channelFault(

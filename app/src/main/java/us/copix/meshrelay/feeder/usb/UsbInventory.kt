@@ -8,7 +8,9 @@ import android.content.IntentFilter
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
+import us.copix.meshrelay.feeder.FeederLog
 import us.copix.meshrelay.feeder.config.UsbDeviceInfo
 import us.copix.meshrelay.feeder.plan.Profiles
 
@@ -16,6 +18,7 @@ class UsbInventory(context: Context) {
     private val app = context.applicationContext
     private val manager = app.getSystemService(Context.USB_SERVICE) as UsbManager
     private val serialCache = app.getSharedPreferences(PREFS_SERIAL, Context.MODE_PRIVATE)
+    private var lastRequestAt = 0L
 
     /** Supported SDR sticks only (used by the planner). */
     fun list(): List<UsbDeviceInfo> {
@@ -65,10 +68,14 @@ class UsbInventory(context: Context) {
     }
 
     fun requestAll() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastRequestAt < 2_000L) return
+        lastRequestAt = now
         try {
             devices().filter { !hasPermission(it) }.forEach { requestPermission(it) }
         } catch (e: Exception) {
             Log.w(TAG, "requestAll failed", e)
+            FeederLog.record("error", "usb", "requestPermission failed: ${e.message}", FeederLog.hintFor(e))
         }
     }
 
@@ -84,12 +91,13 @@ class UsbInventory(context: Context) {
             override fun onReceive(context: Context?, intent: Intent?) {
                 try {
                     when (intent?.action) {
-                        UsbManager.ACTION_USB_DEVICE_ATTACHED,
-                        ACTION_USB_PERMISSION -> requestAll()
+                        UsbManager.ACTION_USB_DEVICE_ATTACHED -> requestAll()
+                        ACTION_USB_PERMISSION -> onPermissionResult(intent)
                     }
                     onChange()
                 } catch (e: Exception) {
                     Log.w(TAG, "usb receiver failed", e)
+                    FeederLog.record("error", "usb", e.toString(), FeederLog.hintFor(e))
                 }
             }
         }
@@ -110,6 +118,36 @@ class UsbInventory(context: Context) {
             Log.e(TAG, "registerReceiver failed", e)
         }
         return receiver
+    }
+
+    private fun onPermissionResult(intent: Intent) {
+        val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+        val device = usbDevice(intent)
+        val name = device?.let { deviceName(it, isSupported(it.vendorId, it.productId)) } ?: "USB device"
+        if (granted) {
+            FeederLog.record(
+                "info",
+                name,
+                "USB permission granted",
+                "If the stick stays blocked, unplug it and plug it back in. Do not tap Allow twice.",
+            )
+        } else {
+            FeederLog.record(
+                "error",
+                name,
+                "USB permission denied",
+                "Unplug the stick and plug it back in, then tap Allow once. On Atlas, confirm this stick's vendor and product are on the default-access list and USB host is Allowed.",
+            )
+        }
+    }
+
+    private fun usbDevice(intent: Intent): UsbDevice? {
+        return if (Build.VERSION.SDK_INT >= 33) {
+            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+        }
     }
 
     fun unregister(receiver: BroadcastReceiver) {

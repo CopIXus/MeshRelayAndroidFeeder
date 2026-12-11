@@ -11,6 +11,7 @@ import android.view.Menu
 import android.view.MenuItem
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -19,6 +20,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import us.copix.meshrelay.feeder.FeederLog
 import us.copix.meshrelay.feeder.R
 import us.copix.meshrelay.feeder.databinding.ActivityMainBinding
 import us.copix.meshrelay.feeder.service.FeederService
@@ -74,6 +76,23 @@ class MainActivity : AppCompatActivity() {
                 return false
             }
 
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                FeederLog.record(
+                    "error",
+                    "console",
+                    "Console page crashed",
+                    "The USB prompt interrupted the page. It will reload. If a stick stays blocked, unplug it and plug it back in once.",
+                )
+                view?.post {
+                    try {
+                        view.loadUrl("http://127.0.0.1:8820/")
+                    } catch (e: Exception) {
+                        Log.e(TAG, "webview reload failed", e)
+                    }
+                }
+                return true
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 if (intent?.getBooleanExtra(UpdateNotifier.EXTRA_OPEN_UPDATES, false) == true) {
                     intent?.removeExtra(UpdateNotifier.EXTRA_OPEN_UPDATES)
@@ -113,10 +132,6 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        try {
-            usb.requestAll()
-        } catch (_: Exception) {
-        }
     }
 
     inner class ConsoleBridge {

@@ -5,8 +5,9 @@ import us.copix.meshrelay.feeder.atlas.ManagedConfigReceiver
 import us.copix.meshrelay.feeder.service.FeederService
 
 class FeederApp : Application() {
-    override fun onCreate() {
+        override fun onCreate() {
         super.onCreate()
+        FeederLog.install(this)
         try {
             ManagedConfigReceiver.apply(this)
         } catch (_: Exception) {

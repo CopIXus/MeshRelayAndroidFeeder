@@ -331,6 +331,16 @@ function renderDiagnostics(st) {
         ).join('')
       : '<span class="hint">No DMR sites.</span>';
   }
+  const appLog = $('appLog');
+  if (appLog) {
+    const rows = (st.system && st.system.app_log) || [];
+    appLog.textContent = rows.length
+      ? rows.slice().reverse().map((e) => {
+          const t = e.at ? new Date(e.at).toLocaleTimeString() : '';
+          return `${t}  ${e.source || ''}  ${e.message || ''}\n  fix: ${e.hint || ''}`;
+        }).join('\n')
+      : 'No app errors yet.';
+  }
   const log = $('audioLog');
   if (log) {
     const events = audio.events || [];

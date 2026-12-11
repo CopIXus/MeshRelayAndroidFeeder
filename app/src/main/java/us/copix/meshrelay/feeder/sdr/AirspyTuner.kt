@@ -40,6 +40,7 @@ class AirspyTuner(
     @Volatile private var status = "airspy-pending"
     @Volatile private var liveMsps = 0.0
     private var reader: Reader? = null
+    private val activeRequests = java.util.concurrent.CopyOnWriteArrayList<UsbRequest>()
     private val free = ArrayBlockingQueue<FloatArray>(POOL_CHUNKS)
     private val ready = ArrayBlockingQueue<FloatArray>(POOL_CHUNKS + 8)
 
@@ -97,7 +98,16 @@ class AirspyTuner(
     }
 
     override fun close() {
-        stopReader()
+        val stopped = stopReader()
+        if (!stopped) {
+            us.copix.meshrelay.feeder.FeederLog.record(
+                "error",
+                "airspy-$id",
+                "USB reader did not stop before close",
+                "Leave this stick plugged in and restart the app. Unplugging it while the prompt is open crashes the USB host.",
+            )
+            return
+        }
         if (streaming) {
             vendorOut(CMD_RECEIVER_MODE, RECEIVER_OFF, 0, null)
             streaming = false
@@ -106,7 +116,10 @@ class AirspyTuner(
             if (device.interfaceCount > 0) connection.releaseInterface(device.getInterface(0))
         } catch (_: Exception) {
         }
-        connection.close()
+        try {
+            connection.close()
+        } catch (_: Exception) {
+        }
         status = "airspy-closed"
     }
 
@@ -161,14 +174,21 @@ class AirspyTuner(
         reader = Reader(ep).also { it.start() }
     }
 
-    private fun stopReader() {
-        val r = reader ?: return
+    private fun stopReader(): Boolean {
+        val r = reader ?: return true
         reader = null
         r.running = false
+        activeRequests.forEach { req ->
+            try {
+                req.cancel()
+            } catch (_: Exception) {
+            }
+        }
         try {
-            r.join(1500)
+            r.join(2000)
         } catch (_: InterruptedException) {
         }
+        return !r.isAlive
     }
 
     private inner class Reader(private val ep: UsbEndpoint) : Thread("airspy-$id") {
@@ -190,7 +210,10 @@ class AirspyTuner(
                     }
                     val buf = ByteBuffer.allocateDirect(TRANSFER_BYTES)
                     req.clientData = buf
-                    if (req.queue(buf)) requests += req else req.close()
+                    if (req.queue(buf)) {
+                        requests += req
+                        activeRequests += req
+                    } else req.close()
                 }
                 if (requests.isEmpty()) {
                     status = "airspy-usb-queue-failed"
@@ -231,30 +254,22 @@ class AirspyTuner(
                         windowBytes = 0
                     }
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                val hint = us.copix.meshrelay.feeder.FeederLog.hintFor(e)
+                status = hint
+                us.copix.meshrelay.feeder.FeederLog.record("error", "airspy-$id", e.toString(), hint)
                 Log.e(TAG, "airspy reader stopped", e)
             } finally {
-                requests.forEach {
+                requests.forEach { req ->
                     try {
-                        it.cancel()
+                        req.cancel()
                     } catch (_: Exception) {
                     }
-                }
-                // Reap cancelled transfers before freeing them.
-                var pending = requests.size
-                while (pending > 0) {
-                    val r = try {
-                        connection.requestWait(100)
-                    } catch (_: Exception) {
-                        null
-                    } ?: break
-                    if (r in requests) pending--
-                }
-                requests.forEach {
                     try {
-                        it.close()
+                        req.close()
                     } catch (_: Exception) {
                     }
+                    activeRequests.remove(req)
                 }
                 converter.close()
                 liveMsps = 0.0
