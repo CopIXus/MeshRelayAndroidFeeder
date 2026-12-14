@@ -37,6 +37,7 @@ class RtlSdrTuner(
     private val shadow = ByteArray(REG_COUNT)
     private var i2cAddr = I2C_R820T
     private var probeNote = ""
+    private var appliedGain = Double.NaN
     private val free = ArrayBlockingQueue<FloatArray>(POOL)
     private val ready = ArrayBlockingQueue<FloatArray>(POOL + 4)
 
@@ -133,6 +134,10 @@ class RtlSdrTuner(
         try {
             i2cRepeater(true)
             tuneHz((centerMhz * 1_000_000.0).toLong())
+            if (gain != appliedGain) {
+                setGain(gain)
+                appliedGain = gain
+            }
             i2cRepeater(false)
         } catch (e: Exception) {
             Log.w(TAG, "rtl tune $centerMhz failed", e)
@@ -153,6 +158,32 @@ class RtlSdrTuner(
         val lo = rfHz + IF_HZ
         setMux(lo)
         setPll(lo)
+    }
+
+    /** librtlsdr r82xx_set_gain: [gainDb] above 0 is manual LNA+mixer steps, 0 or less is tuner AGC. */
+    private fun setGain(gainDb: Double) {
+        if (gainDb <= 0.0) {
+            writeRegMask(0x05, 0x00, 0x10)
+            writeRegMask(0x07, 0x10, 0x10)
+            writeRegMask(0x0c, 0x0b, 0x9f)
+            return
+        }
+        writeRegMask(0x05, 0x10, 0x10)
+        writeRegMask(0x07, 0x00, 0x10)
+        writeRegMask(0x0c, 0x08, 0x9f)
+        val want = Math.round(gainDb * 10.0).toInt()
+        var total = 0
+        var lna = 0
+        var mix = 0
+        for (i in 0 until 15) {
+            if (total >= want) break
+            total += LNA_GAIN_STEPS[++lna]
+            if (total >= want) break
+            total += MIXER_GAIN_STEPS[++mix]
+        }
+        writeRegMask(0x05, lna, 0x0f)
+        writeRegMask(0x07, mix, 0x0f)
+        Log.i(TAG, "gain ${gainDb} dB -> lna=$lna mixer=$mix (${total / 10.0} dB)")
     }
 
     private fun initBaseband() {
@@ -540,6 +571,10 @@ class RtlSdrTuner(
             -54, -36, -41, -40, -32, -14, 14, 53,
             101, 156, 215, 273, 327, 372, 404, 421,
         )
+
+        // Tenths of a dB per step (librtlsdr tuner_r82xx.c).
+        private val LNA_GAIN_STEPS = intArrayOf(0, 9, 13, 40, 38, 13, 31, 22, 26, 31, 26, 14, 19, 5, 35, 13)
+        private val MIXER_GAIN_STEPS = intArrayOf(0, 5, 10, 10, 19, 9, 10, 25, 17, 10, 8, 16, 13, 6, 3, -8)
 
         private val INIT_REGS = byteArrayOf(
             0x83.toByte(), 0x32, 0x75, 0xc0.toByte(), 0x40, 0xd6.toByte(), 0x6c,

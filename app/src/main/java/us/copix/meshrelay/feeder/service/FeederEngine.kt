@@ -91,6 +91,8 @@ class FeederEngine(private val context: Context) {
     private val audioEvents = ArrayDeque<AudioEvent>()
     private val audioEventsLock = Any()
     private val tickUsedUs = AtomicLong(0)
+    /** Share of wall time the processing loop spends in [tick], in tenths of a percent. */
+    private val loopBusyPermille = AtomicLong(0)
     private val dropSnapshots = ConcurrentHashMap<String, Pair<Long, Long>>()
     private var usbReceiver: android.content.BroadcastReceiver? = null
     private val rebuildMutex = Mutex()
@@ -553,7 +555,9 @@ class FeederEngine(private val context: Context) {
             else -> "IQ path ${active.joinToString { it.iqSource.ifBlank { "unknown" } }}"
         }
         val usedUs = tickUsedUs.get()
-        val tickPct = (usedUs.toDouble() / TICK_BUDGET_US.toDouble() * 100.0).coerceIn(0.0, 999.0)
+        // Every pass drains all queued IQ and then sleeps 5 ms, so one pass against the 60 ms
+        // budget reads low. The loop's busy share of wall time is the real headroom.
+        val tickPct = loopBusyPermille.get() / 10.0
         val mem = memoryStats()
         return SystemStatus(
             hostname = Build.MODEL,
@@ -574,7 +578,7 @@ class FeederEngine(private val context: Context) {
             ramAvailMb = mem.second,
             tickBudgetUs = TICK_BUDGET_US,
             tickUsedUs = usedUs,
-            tickUsedPct = Math.round(tickPct * 10) / 10.0,
+            tickUsedPct = tickPct,
             appLog = FeederLog.lines().map {
                 us.copix.meshrelay.feeder.config.AppLogLine(it.at, it.level, it.source, it.message, it.hint)
             },
@@ -794,7 +798,7 @@ class FeederEngine(private val context: Context) {
     ) {
             val existing = tuners[r.receiverId]
             if (existing != null && existing.fault().isBlank()) {
-                existing.tune(r.centerMhz, cfg.sdr.gain)
+                existing.tune(r.centerMhz, gainFor(cfg, r))
                 return
             }
             if (existing != null) {
@@ -838,9 +842,12 @@ class FeederEngine(private val context: Context) {
             if (tuner.fault().isNotBlank()) {
                 Log.w(TAG, "tuner ${r.receiverId} ${tuner.fault()}")
             }
-            tuner.tune(r.centerMhz, cfg.sdr.gain)
+            tuner.tune(r.centerMhz, gainFor(cfg, r))
             tuners[r.receiverId] = tuner
     }
+
+    private fun gainFor(cfg: FeederConfig, r: us.copix.meshrelay.feeder.plan.ReceiverOut): Double =
+        cfg.receivers.find { it.serial == r.serial }?.gain ?: cfg.sdr.gain
 
     private fun channelFault(
         ch: us.copix.meshrelay.feeder.config.Channel,
@@ -972,9 +979,19 @@ class FeederEngine(private val context: Context) {
     private suspend fun runLoop() {
         lastUsbFingerprint = usb.fingerprint()
         var usbPoll = 0
+        var windowStart = System.nanoTime()
+        var windowBusyNs = 0L
         while (scope.isActive) {
             if (!paused.get()) {
+                val t0 = System.nanoTime()
                 tick()
+                windowBusyNs += System.nanoTime() - t0
+            }
+            val wall = System.nanoTime() - windowStart
+            if (wall >= 2_000_000_000L) {
+                loopBusyPermille.set(windowBusyNs * 1000L / wall)
+                windowStart = System.nanoTime()
+                windowBusyNs = 0L
             }
             usbPoll++
             // Re-scan USB ~every 2s in case attach broadcasts are missed (hubs / OTG).

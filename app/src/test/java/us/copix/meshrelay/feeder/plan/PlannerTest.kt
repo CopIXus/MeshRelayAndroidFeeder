@@ -183,6 +183,20 @@ class PlannerTest {
     }
 
     @Test
+    fun loneChannelSitsInsideThePassbandNotAtTheEdge() {
+        val cfg = FeederConfig(
+            channels = listOf(
+                Channel(id = "rescue", name = "Rescue", frequencyMhz = 453.3625, enabled = true),
+            ),
+        )
+        val usb = listOf(UsbDeviceInfo(id = "0", name = "RTL", serial = "s0", profile = "rtlsdr"))
+        val a = Planner.plan(cfg, usb)
+        val rx = a.receivers.first { it.status == "In use" }
+        val off = kotlin.math.abs(rx.centerMhz - 453.3625)
+        assertTrue("offset $off MHz should clear the DC notch and the band edge", off in 0.3..0.7)
+    }
+
+    @Test
     fun pinKeepsChannelOnThatStick() {
         val cfg = FeederConfig(
             channels = listOf(

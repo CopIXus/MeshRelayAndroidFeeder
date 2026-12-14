@@ -37,6 +37,7 @@ class AirspyTuner(
     private var endpoint: UsbEndpoint? = null
     private var rateHz: Int = (profile.sampleRateMhz * 1_000_000).toInt()
     private var rateList: String = ""
+    private var appliedGain = Double.NaN
     @Volatile private var status = "airspy-pending"
     @Volatile private var liveMsps = 0.0
     private var reader: Reader? = null
@@ -132,6 +133,10 @@ class AirspyTuner(
             status = "airspy-tune-failed @$centerMhz"
             Log.w(TAG, "set freq $hz -> $n")
             return
+        }
+        if (gain != appliedGain) {
+            applyGain(gain)
+            appliedGain = gain
         }
         if (!streaming) {
             vendorOut(CMD_RECEIVER_MODE, RECEIVER_OFF, 0, null)
@@ -348,6 +353,23 @@ class AirspyTuner(
         Log.i(TAG, status)
     }
 
+    /**
+     * [preset] 0–21 is libairspy's linearity gain (21 = most). The receiver gain field is in dB
+     * for RTL sticks, so any value outside 0–21 (the 32.8 default) keeps fixed LNA/mixer/VGA 10.
+     */
+    private fun applyGain(preset: Double) {
+        vendorIn(CMD_SET_LNA_AGC, 0, 0, ByteArray(1))
+        vendorIn(CMD_SET_MIXER_AGC, 0, 0, ByteArray(1))
+        val i = if (preset in 0.0..21.0) LINEARITY_STEPS - Math.round(preset).toInt() else -1
+        val lna = if (i >= 0) LINEARITY_LNA[i] else 10
+        val mixer = if (i >= 0) LINEARITY_MIXER[i] else 10
+        val vga = if (i >= 0) LINEARITY_VGA[i] else 10
+        vendorIn(CMD_SET_LNA_GAIN, 0, lna, ByteArray(1))
+        vendorIn(CMD_SET_MIXER_GAIN, 0, mixer, ByteArray(1))
+        vendorIn(CMD_SET_VGA_GAIN, 0, vga, ByteArray(1))
+        Log.i(TAG, "gain preset=$preset lna=$lna mixer=$mixer vga=$vga")
+    }
+
     private fun vendorIn(request: Int, value: Int, index: Int, buffer: ByteArray): Int =
         connection.controlTransfer(REQ_IN, request, value, index, buffer, buffer.size, TIMEOUT)
 
@@ -366,6 +388,8 @@ class AirspyTuner(
         private const val CMD_SET_LNA_GAIN = 14
         private const val CMD_SET_MIXER_GAIN = 15
         private const val CMD_SET_VGA_GAIN = 16
+        private const val CMD_SET_LNA_AGC = 17
+        private const val CMD_SET_MIXER_AGC = 18
         private const val CMD_GET_SAMPLERATES = 25
         private const val CMD_SET_PACKING = 26
         private const val RECEIVER_OFF = 0
@@ -374,6 +398,12 @@ class AirspyTuner(
         private const val TRANSFER_COUNT = 32
         private const val CHUNK_FLOATS = TRANSFER_BYTES / 2
         private const val POOL_CHUNKS = 128
+
+        // libairspy airspy_set_linearity_gain tables, indexed by 21 - preset.
+        private const val LINEARITY_STEPS = 21
+        private val LINEARITY_VGA = intArrayOf(13, 12, 11, 11, 11, 11, 11, 10, 10, 10, 10, 10, 10, 10, 10, 10, 9, 8, 7, 6, 5, 4)
+        private val LINEARITY_MIXER = intArrayOf(12, 12, 11, 9, 8, 7, 6, 6, 5, 0, 0, 1, 0, 0, 2, 2, 1, 1, 1, 1, 0, 0)
+        private val LINEARITY_LNA = intArrayOf(14, 14, 14, 13, 12, 10, 9, 9, 8, 9, 8, 6, 5, 3, 1, 0, 0, 0, 0, 0, 0, 0)
 
         fun isAirspy(device: UsbDevice): Boolean =
             device.vendorId == 0x1d50 && device.productId in setOf(0x60a1, 0x60a2)

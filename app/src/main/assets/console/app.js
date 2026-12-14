@@ -362,18 +362,17 @@ function renderPhoneStats(st) {
   const thermal = phone.thermal_status || sys.thermal_status || '—';
   const tickPct = phone.tick_used_pct != null ? phone.tick_used_pct : sys.tick_used_pct;
   const tickUsed = phone.tick_used_us != null ? phone.tick_used_us : sys.tick_used_us;
-  const tickBudget = phone.tick_budget_us != null ? phone.tick_budget_us : sys.tick_budget_us;
   const el = $('phoneMet');
   if (!el) return;
-  const tickCls = tickPct > 90 ? 'bad' : (tickPct > 60 ? 'warn' : 'ok');
+  const tickCls = tickPct > 90 ? 'bad' : (tickPct > 75 ? 'warn' : 'ok');
   const thermCls = (thermal === 'severe' || thermal === 'critical' || thermal === 'emergency') ? 'bad'
     : (thermal === 'moderate' || thermal === 'light' ? 'warn' : '');
   el.innerHTML =
     tile(cpu >= 85 ? 'warn' : '', 'CPU', cpu >= 0 ? (Number(cpu).toFixed(1) + '%') : '—', 'process share') +
     tile('', 'RAM', (ramUsed >= 0 ? ramUsed + ' MB' : '—'), ramAvail >= 0 ? (ramAvail + ' MB free') : '') +
     tile(thermCls, 'Thermal', thermal, 'PowerManager') +
-    tile(tickCls, 'Tick budget', tickPct != null ? (Number(tickPct).toFixed(1) + '%') : '—',
-      (tickUsed != null ? tickUsed : '—') + ' / ' + (tickBudget != null ? tickBudget : 60000) + ' µs');
+    tile(tickCls, 'Processing', tickPct != null ? (Number(tickPct).toFixed(1) + '%') : '—',
+      'busy · last pass ' + (tickUsed != null ? (tickUsed / 1000).toFixed(1) + ' ms' : '—'));
 }
 
 function renderUsb(usb) {
@@ -963,7 +962,7 @@ function receiverForm(r) {
     ${fl('Profile', `<select data-f="profile">${opt('rtlsdr', 'RTL-SDR')}${opt('airspy_mini', 'Airspy Mini')}${opt('airspy_r2', 'Airspy R2')}</select>`)}
     ${fl('Role', `<input data-f="role" value="${esc(r.role || '')}" placeholder="dmr">`)}
     ${fl('Center MHz', `<input data-f="center_mhz" type="number" step="0.0001" value="${r.center_mhz ?? ''}">`)}
-    ${fl('Gain', `<input data-f="gain" type="number" step="0.1" value="${r.gain ?? 32.8}">`)}
+    ${fl('Gain', `<input data-f="gain" type="number" step="0.1" value="${r.gain ?? 32.8}" title="RTL: dB, 0 = auto. Airspy: 0–21 linearity preset, above 21 = fixed mid gain.">`)}
     ${fl('PPM', `<input data-f="ppm" type="number" step="0.1" value="${r.ppm ?? 0}">`)}
   </div>
   <div class="row"><label class="sw"><input type="checkbox" data-f="locked" ${r.locked ? 'checked' : ''}><i></i>Lock center frequency</label></div>`;

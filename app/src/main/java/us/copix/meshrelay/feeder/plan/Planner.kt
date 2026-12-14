@@ -304,6 +304,7 @@ object Planner {
         if (freqs.isEmpty()) return 0.0
         val half = profile.usableSpanMhz / 2.0
         val edge = profile.edgeGuardKhz / 1000.0
+        val dc = profile.dcNotchKhz / 1000.0
         val minF = freqs.minOrNull()!!
         val maxF = freqs.maxOrNull()!!
         val lo = minF - half + edge
@@ -311,13 +312,25 @@ object Planner {
         if (lo > hi) return null
         val mid = (minF + maxF) / 2.0
         if (freqs.all { freqFits(profile, mid, it) }) return mid
-        val steps = 200
+        // The mid sits on the DC notch (e.g. a lone channel). Take the center that keeps every
+        // channel farthest from both the notch and the band edge, where RTL rolloff costs SNR.
+        val steps = 400
         val step = (hi - lo) / steps
+        var best: Double? = null
+        var bestMargin = Double.NEGATIVE_INFINITY
         for (i in 0..steps) {
             val c = lo + i * step
-            if (freqs.all { freqFits(profile, c, it) }) return c
+            if (!freqs.all { freqFits(profile, c, it) }) continue
+            val margin = freqs.minOf { f ->
+                val off = abs(f - c)
+                min(half - edge - off, off - dc)
+            }
+            if (margin > bestMargin) {
+                bestMargin = margin
+                best = c
+            }
         }
-        return null
+        return best
     }
 
     private fun suggestProfile(freq: Double, cluster: List<Double>): Profile {
