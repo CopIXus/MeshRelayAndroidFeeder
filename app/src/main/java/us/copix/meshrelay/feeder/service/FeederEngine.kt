@@ -93,6 +93,7 @@ class FeederEngine(private val context: Context) {
     private val tickUsedUs = AtomicLong(0)
     /** Share of wall time the processing loop spends in [tick], in tenths of a percent. */
     private val loopBusyPermille = AtomicLong(0)
+    private val processLock = Any()
     private val dropSnapshots = ConcurrentHashMap<String, Pair<Long, Long>>()
     private var usbReceiver: android.content.BroadcastReceiver? = null
     private val rebuildMutex = Mutex()
@@ -179,7 +180,7 @@ class FeederEngine(private val context: Context) {
     fun stop() {
         loopJob?.cancel()
         usbReceiver?.let { usb.unregister(it) }
-        closeAll()
+        synchronized(processLock) { closeAll() }
         scope.cancel()
     }
 
@@ -722,6 +723,16 @@ class FeederEngine(private val context: Context) {
             Log.w(TAG, "usb list failed", e)
             emptyList()
         }
+        // tick() runs on another Default thread inside native channelizer/DMR code; closing
+        // those handles under it is a use-after-free that kills the process.
+        synchronized(processLock) { rebuildLocked(reason, cfg, devices) }
+    }
+
+    private fun rebuildLocked(
+        reason: String,
+        cfg: FeederConfig,
+        devices: List<us.copix.meshrelay.feeder.config.UsbDeviceInfo>,
+    ) {
         try {
             assignment = Planner.plan(cfg, devices)
         } catch (e: Exception) {
@@ -984,7 +995,7 @@ class FeederEngine(private val context: Context) {
         while (scope.isActive) {
             if (!paused.get()) {
                 val t0 = System.nanoTime()
-                tick()
+                synchronized(processLock) { tick() }
                 windowBusyNs += System.nanoTime() - t0
             }
             val wall = System.nanoTime() - windowStart
